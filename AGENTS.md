@@ -25,6 +25,9 @@ uv run pytest
 
 # 一键启动 CLI（查看帮助）
 uv run dsh-compress-bench --help
+
+# 运行真实 dsh npm 包 + Cordis 插件 + TLS 1.3 网络栈测试（Node.js >= 22.15）
+cd dsh-e2e-bench && npm ci && npm test
 ```
 
 - Python 要求：`>=3.11`。

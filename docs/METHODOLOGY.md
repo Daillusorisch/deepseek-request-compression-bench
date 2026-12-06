@@ -43,7 +43,16 @@
 2. **真实生产 700K+ 锚点交叉验证**：真实日志中已存在 `792,517 tokens`（`2.53 MB`）的单次生产请求，可直接与构造的 `700K`（`2.34 MB`）相互印证（`zstd:3` 降幅分别为 `70.92%` 与 `75.08%`，处于一致区间）。
 3. **64KB 独立分块保守下界**：额外将每份 700K–5M 请求体切分为互不共享词典的 64KB 独立块分别压缩求和，证明**即便完全消除跨 64KB 远距离冗余**，`zstd:3` 仍稳定节省 **68.1%–69.4%** 带宽，`gzip:6` 仍稳定节省 **70.3%–71.8%** 带宽。
 
-## 5. 隐私与脱敏保障
+## 5. 真实 DeepSeek Harness 网络栈与服务端 OS CPU 实测方法（`dsh-e2e-bench/`）
+
+为补齐离线进程内 C 库基准与真实线上网络栈之间的最后一公里差距，仓库额外引入了基于官方 npm 包的端到端真实网络栈压测工程（`dsh-e2e-bench/`）：
+
+1. **真实官方客户端栈**：直接依赖 `@deepseek-ai/cordis`、`@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-llm-deepseek` 与 `@deepseek-ai/dsh-llm-deepseek-api-key`（`0.2.2-rc.5`），通过标准 `Cordis Service` 插件（`src/plugin-request-compression.mjs`）无侵入拦截 `DeepSeekAdapter` 发出的 `/messages` POST 请求，并调用 Node.js 原生 `node:zlib` 完成 `gzip` / `zstd` 压缩与 `Content-Encoding` 注入。
+2. **独立 OS 进程 TLS 1.3 服务端与真实 OS CPU 测量**：服务端运行在独立的操作系统子进程中，使用纯 `node:crypto` 运行时生成的临时 ECDSA P-256 证书强制协商 `TLSv1.3 / TLS_AES_256_GCM_SHA384`。接收加密报文后采用原生单次 C 解压（`gunzipSync` / `zstdDecompressSync`，避免 Node.js 默认 16KB `Transform` 流反复跨 libuv 线程池引入额外调度噪声），随后执行真实 `JSON.parse()` 并返回标准 DeepSeek Messages SSE 事件流。每批次通过 `/__metrics` 读取 Linux `process.cpuUsage()`（`user + system` 微秒），直接测得包含 **内核 TCP recv + OpenSSL TLS 1.3 解密 + 解压 + JSON 解析 + SSE 写回** 的真实服务端 OS 总 CPU。
+3. **Layer-4 真实 TCP 密文限速与 RTT 代理**：代理工作在纯 TCP 层，**绝不终结 TLS**；对客户端发出的真实 TLS 1.3 密文按 16KB 块做令牌桶限速、双程 RTT 传播延迟与 `socket.pause()/resume()` 内核背压，在非 root 权限的 Linux 环境下稳定复现 5 / 10 / 20 / 50 / 100 Mbps 上行与 10–60 ms RTT。
+4. **精准端到端 TTFT 合成口径**：真实总 TTFT = 实测 `dsh` 端到端网络栈耗时（从 `ctx.llm.stream()` 发包到官方 `translate(parseSse())` 产出首个 token chunk） + 服务端推理 TTFT。推理 TTFT 取三档公开/保守对照：**DeepSeek 官方 DeepInfer 公布的 DeepSeek-V4.1-Flash P50 = `277 ms`**、**P90 = `459 ms`**（~98K 平均输入、~97.2% Prefix Cache 命中），以及 **`1,000 ms`**（1M–5M 重载保守参考）。
+
+## 6. 隐私与脱敏保障
 
 - 所有公开发布的 `data/*.json` 与 `data/*.csv` 仅保留数值统计、分桶聚合、压缩比与耗时；
 - 原始日志在各自宿主机本地只读扫描，绝不入库；
