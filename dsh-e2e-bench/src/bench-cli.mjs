@@ -51,10 +51,10 @@ export const DEFAULT_CPU_CODECS = [
   { encoding: "gzip", level: 3, name: "gzip:3" },
   { encoding: "gzip", level: 6, name: "gzip:6" },
   { encoding: "gzip", level: 9, name: "gzip:9" },
-  { encoding: "zstd", level: -1, name: "zstd:-1" },
   { encoding: "zstd", level: 1, name: "zstd:1" },
   { encoding: "zstd", level: 2, name: "zstd:2" },
   { encoding: "zstd", level: 3, name: "zstd:3" },
+  { encoding: "zstd", level: 4, name: "zstd:4" },
   { encoding: "zstd", level: 6, name: "zstd:6" },
   { encoding: "zstd", level: 9, name: "zstd:9" },
   { encoding: "zstd", level: 12, name: "zstd:12" },
@@ -373,6 +373,7 @@ export async function runRealE2eBenchmark({
           server_os_cpu_user_ms_per_req: metrics.cpuUserMsPerRequest,
           server_os_cpu_sys_ms_per_req: metrics.cpuSystemMsPerRequest,
           server_delta_cpu_vs_none_ms: deltaCpu,
+          server_avg_decompress_ms: metrics.avgDecompressMs ?? 0,
           server_avg_json_parse_ms: metrics.avgJsonParseMs,
           server_avg_recv_decomp_ms: metrics.avgRecvDecompMs,
           tls_protocol: metrics.lastRequest?.tlsProtocol ?? null,
@@ -410,12 +411,12 @@ export async function runRealE2eBenchmark({
           ctxNet.requestCompression.clearRecords();
           ctxNet.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
 
-          // 对超大明文在极低带宽（如 5M @ 5Mbps 单次 ~30s）测 1 次；其余测 2-3 次取中位数
+          // 按实际预期线上传输耗时动态选择重复次数（>5s 测 1 次，1.5-5s 测 2 次，<1.5s 测 3 次）
           const probeRawBytes =
             serverCpuBench.find((x) => x.scenario === payload.label)?.raw_bytes ?? 1_000_000;
-          const estWireSec =
-            codec.name === "none" ? (probeRawBytes * 8) / (prof.uplinkMbps * 1_000_000) : 0.5;
-          const repeats = quick ? 1 : estWireSec >= 8 ? 1 : estWireSec >= 2 ? 2 : 3;
+          const estBytes = codec.name === "none" ? probeRawBytes : probeRawBytes * 0.27;
+          const estWireSec = (estBytes * 8) / (prof.uplinkMbps * 1_000_000);
+          const repeats = quick ? 1 : estWireSec >= 5 ? 1 : estWireSec >= 1.5 ? 2 : 3;
 
           const ttftSamples = [];
           const upCipherSamples = [];

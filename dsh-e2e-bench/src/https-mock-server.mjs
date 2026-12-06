@@ -14,52 +14,50 @@
 import https from "node:https";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import { createGunzip, createZstdDecompress } from "node:zlib";
+import { gunzipSync, zstdDecompressSync } from "node:zlib";
 
 function readAndDecompressBody(req) {
   return new Promise((resolve, reject) => {
     const encoding = (req.headers["content-encoding"] || "identity").toLowerCase().trim();
+    const wireChunks = [];
     let wireBytes = 0;
-    const chunks = [];
     const tFirstRead = performance.now();
 
     req.on("data", (chunk) => {
       wireBytes += chunk.byteLength;
+      wireChunks.push(chunk);
     });
-
-    let stream = req;
-    if (encoding === "gzip") {
-      const gunzip = createGunzip();
-      req.on("error", reject);
-      gunzip.on("error", reject);
-      stream = req.pipe(gunzip);
-    } else if (encoding === "zstd") {
-      if (typeof createZstdDecompress !== "function") {
-        reject(new Error("当前 Node.js 版本不支持 createZstdDecompress"));
-        return;
+    req.on("error", reject);
+    req.on("end", () => {
+      try {
+        const tWireDone = performance.now();
+        const wireBuf = wireChunks.length === 1 ? wireChunks[0] : Buffer.concat(wireChunks, wireBytes);
+        const tDecomp0 = performance.now();
+        let rawBuf;
+        if (encoding === "gzip") {
+          rawBuf = gunzipSync(wireBuf);
+        } else if (encoding === "zstd") {
+          if (typeof zstdDecompressSync !== "function") {
+            throw new Error("当前 Node.js 版本不支持 zstdDecompressSync");
+          }
+          rawBuf = zstdDecompressSync(wireBuf);
+        } else if (encoding === "identity" || encoding === "") {
+          rawBuf = wireBuf;
+        } else {
+          throw new Error(`不支持的 Content-Encoding: ${encoding}`);
+        }
+        const tDecomp1 = performance.now();
+        resolve({
+          encoding: encoding || "identity",
+          wireBytes,
+          rawBuf,
+          recvWireMs: tWireDone - tFirstRead,
+          decompressMs: tDecomp1 - tDecomp0,
+          recvAndDecompressMs: tDecomp1 - tFirstRead,
+        });
+      } catch (err) {
+        reject(err);
       }
-      const unzstd = createZstdDecompress();
-      req.on("error", reject);
-      unzstd.on("error", reject);
-      stream = req.pipe(unzstd);
-    } else if (encoding !== "identity" && encoding !== "") {
-      reject(new Error(`不支持的 Content-Encoding: ${encoding}`));
-      return;
-    }
-
-    stream.on("data", (chunk) => {
-      chunks.push(chunk);
-    });
-    stream.on("error", reject);
-    stream.on("end", () => {
-      const tBodyReady = performance.now();
-      const rawBuf = Buffer.concat(chunks);
-      resolve({
-        encoding: encoding || "identity",
-        wireBytes,
-        rawBuf,
-        recvAndDecompressMs: tBodyReady - tFirstRead,
-      });
     });
   });
 }
@@ -119,6 +117,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
   let totalWireBytes = 0;
   let totalRawBytes = 0;
   let totalJsonParseMs = 0;
+  let totalDecompressMs = 0;
   let totalRecvDecompMs = 0;
   let lastRequest = null;
 
@@ -148,6 +147,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
           totalWireBytes = 0;
           totalRawBytes = 0;
           totalJsonParseMs = 0;
+          totalDecompressMs = 0;
           totalRecvDecompMs = 0;
           lastRequest = null;
           res.writeHead(200, { "content-type": "application/json" });
@@ -175,6 +175,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
               cpuUserMsPerRequest: requestCount > 0 ? Number((userMs / requestCount).toFixed(4)) : 0,
               cpuSystemMsPerRequest: requestCount > 0 ? Number((systemMs / requestCount).toFixed(4)) : 0,
               avgJsonParseMs: requestCount > 0 ? Number((totalJsonParseMs / requestCount).toFixed(4)) : 0,
+              avgDecompressMs: requestCount > 0 ? Number((totalDecompressMs / requestCount).toFixed(4)) : 0,
               avgRecvDecompMs: requestCount > 0 ? Number((totalRecvDecompMs / requestCount).toFixed(4)) : 0,
               lastRequest,
             })
@@ -183,7 +184,8 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
         }
 
         if (req.method === "POST" && req.url && req.url.endsWith("/messages")) {
-          const { encoding, wireBytes, rawBuf, recvAndDecompressMs } = await readAndDecompressBody(req);
+          const { encoding, wireBytes, rawBuf, recvWireMs, decompressMs, recvAndDecompressMs } =
+            await readAndDecompressBody(req);
           const tParse0 = performance.now();
           const parsed = JSON.parse(rawBuf.toString("utf8"));
           const jsonParseMs = performance.now() - tParse0;
@@ -195,6 +197,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
           totalWireBytes += wireBytes;
           totalRawBytes += rawBuf.byteLength;
           totalJsonParseMs += jsonParseMs;
+          totalDecompressMs += decompressMs;
           totalRecvDecompMs += recvAndDecompressMs;
           lastRequest = {
             encoding,
@@ -202,6 +205,8 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
             rawBytes: rawBuf.byteLength,
             messageCount: Array.isArray(parsed.messages) ? parsed.messages.length : 0,
             model: parsed.model ?? "",
+            recvWireMs: Number(recvWireMs.toFixed(4)),
+            decompressMs: Number(decompressMs.toFixed(4)),
             recvAndDecompressMs: Number(recvAndDecompressMs.toFixed(4)),
             jsonParseMs: Number(jsonParseMs.toFixed(4)),
             tlsProtocol,
