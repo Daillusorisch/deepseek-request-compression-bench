@@ -25,3 +25,10 @@ local_runs/
 Thumbs.db
 .vscode/
 .idea/
+
+# Node.js (dsh-e2e-bench)
+node_modules/
+dsh-e2e-bench/node_modules/
+*.pem
+*.key
+*.crt
