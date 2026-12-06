@@ -309,7 +309,11 @@ def analyze_payload_breakdown(body: dict[str, Any], total_bytes: int, image_ref_
         else 0
     )
     msgs = body.get("messages") or []
-    msgs_bytes = len(json.dumps(msgs, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    # 通过将 messages 置空计算精确差值，避免对超大 messages 列表做第二次完整 JSON 序列化
+    skeleton = dict(body)
+    skeleton["messages"] = []
+    skeleton_bytes = len(json.dumps(skeleton, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    msgs_bytes = max(2, total_bytes - skeleton_bytes + 2)
 
     thinking_bytes = 0
     tool_result_bytes = 0

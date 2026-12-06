@@ -10,8 +10,8 @@ from __future__ import annotations
 import os
 import platform
 import statistics
-from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -113,6 +113,7 @@ def _analyze_single_session_worker(
     include_all_models: bool,
     gzip_levels: tuple[int, ...],
     zstd_levels: tuple[int, ...],
+    inner_threads: int = 1,
 ) -> dict[str, Any]:
     """单会话无状态并行工作函数：返回严格脱敏的聚合统计（零文本、零路径）。"""
     ds = DiscoveredSession(
@@ -159,13 +160,17 @@ def _analyze_single_session_worker(
     # 记录本会话每个上下文分桶中最具代表性（最接近桶上限）的一步 seq，用于后续主进程精准抽取真实密集压测样本
     anchor_candidates: dict[str, tuple[int, int, int]] = {}  # bucket -> (raw_bytes, prompt_tokens, seq)
 
-    for step in parse_session_steps(ds, mf, session_index=0, summary_out=summary):
-        body, img_count = build_dsh_request_body(step)
-        raw = serialize_dsh_payload(body)
-        raw_len = len(raw)
-        sizes = measure_population_sizes(raw, gzip_levels=gzip_levels, zstd_levels=zstd_levels)
-        bd = analyze_payload_breakdown(body, raw_len, img_count)
+    codec_plan = [("gzip", lv) for lv in gzip_levels] + [("zstd", lv) for lv in zstd_levels]
+    thread_pool = ThreadPoolExecutor(max_workers=inner_threads) if inner_threads > 1 else None
+    batch_size = 4 if inner_threads >= 8 else 1
 
+    def _consume_step_result(
+        step,
+        raw_len: int,
+        sizes: dict[str, int],
+        bd,
+    ) -> None:
+        nonlocal sess_raw_total, sess_peak_raw, sess_peak_prompt, sess_prompt_total, sess_cache_read_total, sess_output_total
         pt = step.usage.prompt_tokens
         effective_pt = pt if pt > 0 else int(raw_len / DEFAULT_ESTIMATED_BYTES_PER_TOKEN)
         if pt >= 2_000:
@@ -242,6 +247,39 @@ def _analyze_single_session_worker(
         prev_cand = anchor_candidates.get(bname)
         if prev_cand is None or raw_len > prev_cand[0]:
             anchor_candidates[bname] = (raw_len, effective_pt, step.seq)
+
+    pending_batch: list[tuple[Any, int, Any, dict[str, Any]]] = []
+
+    def _flush_batch() -> None:
+        for st, rlen, bd_item, fut_map in pending_batch:
+            sizes_done = {k: len(f.result()) for k, f in fut_map.items()}
+            _consume_step_result(st, rlen, sizes_done, bd_item)
+        pending_batch.clear()
+
+    try:
+        from .compressor import compress_bytes
+
+        for step in parse_session_steps(ds, mf, session_index=0, summary_out=summary):
+            body, img_count = build_dsh_request_body(step)
+            raw = serialize_dsh_payload(body)
+            raw_len = len(raw)
+            bd = analyze_payload_breakdown(body, raw_len, img_count)
+            if thread_pool is not None and raw_len >= 65_536:
+                fut_map = {
+                    f"{algo}:{lv}": thread_pool.submit(compress_bytes, raw, algo, lv)
+                    for algo, lv in codec_plan
+                }
+                pending_batch.append((step, raw_len, bd, fut_map))
+                if len(pending_batch) >= batch_size:
+                    _flush_batch()
+            else:
+                sizes = measure_population_sizes(raw, gzip_levels=gzip_levels, zstd_levels=zstd_levels)
+                _consume_step_result(step, raw_len, sizes, bd)
+        if pending_batch:
+            _flush_batch()
+    finally:
+        if thread_pool is not None:
+            thread_pool.shutdown(wait=True)
 
     session_row: dict[str, Any] | None = None
     if summary.matched_steps > 0:
@@ -421,11 +459,15 @@ def analyze_sessions_directory(
     cfg_str = str(model_config_path) if model_config_path is not None else None
     ckeys = _codec_keys(population_gzip_levels, population_zstd_levels)
 
-    max_workers = workers if workers is not None else min(max(1, (os.cpu_count() or 1)), 16)
+    # LPT 调度：按文件体积从大到小优先提交，避免巨型单会话拖尾
+    ordered_discovered = sorted(discovered, key=lambda d: d.file_size_bytes, reverse=True)
+    cpu_total = os.cpu_count() or 1
+    max_workers = workers if workers is not None else min(max(1, cpu_total), 16)
+    inner_threads = max(1, min(6, cpu_total // max(1, min(max_workers, len(ordered_discovered)))))
     worker_results: list[dict[str, Any]] = []
 
-    if max_workers <= 1 or len(discovered) <= 2:
-        for ds in discovered:
+    if max_workers <= 1 or len(ordered_discovered) <= 2:
+        for ds in ordered_discovered:
             worker_results.append(
                 _analyze_single_session_worker(
                     str(ds.path),
@@ -436,10 +478,11 @@ def analyze_sessions_directory(
                     include_all_models,
                     population_gzip_levels,
                     population_zstd_levels,
+                    inner_threads=min(4, cpu_total) if max_workers > 1 else 1,
                 )
             )
     else:
-        with ProcessPoolExecutor(max_workers=min(max_workers, len(discovered))) as ex:
+        with ProcessPoolExecutor(max_workers=min(max_workers, len(ordered_discovered))) as ex:
             futs = [
                 ex.submit(
                     _analyze_single_session_worker,
@@ -451,8 +494,13 @@ def analyze_sessions_directory(
                     include_all_models,
                     population_gzip_levels,
                     population_zstd_levels,
+                    inner_threads=(
+                        min(16, max(8, cpu_total // 2))
+                        if ds.file_size_bytes >= 15 * 1024 * 1024
+                        else (max(2, inner_threads) if ds.file_size_bytes >= 4 * 1024 * 1024 else 1)
+                    ),
                 )
-                for ds in discovered
+                for ds in ordered_discovered
             ]
             for fut in as_completed(futs):
                 worker_results.append(fut.result())
@@ -581,6 +629,7 @@ def analyze_sessions_directory(
             dense_real_anchors.append(
                 {
                     "bucket": label,
+                    "measured_on": host_label,
                     "benchmark": dense.to_dict(),
                     "key_codecs": key_codecs,
                 }
@@ -599,6 +648,8 @@ def analyze_sessions_directory(
                 gzip_levels=dense_gzip_levels,
                 zstd_levels=dense_zstd_levels,
             )
+            for item in extreme_results:
+                item["measured_on"] = host_label
 
     # 汇总会话级分布（排序后匿名化，去掉一切可识别顺序）
     session_rows.sort(key=lambda r: r["cumulative_raw_bytes"], reverse=True)
