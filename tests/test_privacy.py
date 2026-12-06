@@ -1,6 +1,6 @@
 """自动化隐私防泄漏审计测试（纯通用结构化规则，自身不含任何私有字面量）。
 
-确保整个公开仓库（含 `data/`、`docs/`、`config/`、`src/`、`tests/`、`dsh-e2e-bench/` 与顶层文档，
+确保整个公开仓库（含 `data/`、`config/`、`src/`、`tests/`、`dsh-e2e-bench/` 与顶层文档，
 自动跳过 `.git` / `.venv` / `node_modules` / 缓存目录）不包含：
 - 任何操作系统用户主目录绝对路径；
 - 任何会话 UUID v4、API Key 或 SSH 主机凭据；

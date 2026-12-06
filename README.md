@@ -26,7 +26,7 @@
 
 ## 二、方法
 
-本项目采用离线全量重建与真实网络栈实测两套交叉验证流程（详细口径见 [docs/METHODOLOGY.md](docs/METHODOLOGY.md)）：
+本项目采用离线全量重建与真实网络栈实测两套交叉验证流程：
 
 ### 2.1 离线全量重建与 31 级密集压测（Python / `uv`）
 
@@ -50,7 +50,7 @@
 
 ## 三、数据（样本特征与清洗统计）
 
-样本来自单一重度开发者的两台开发主机，各主机单独去重后合并为脱敏聚合报告（单机汇总已写入 [data/merged_summary.json](data/merged_summary.json) 的 `source_summaries` 字段，可直接复算下表）。
+样本来自本人的两台开发主机，各主机单独去重后合并为脱敏聚合报告（单机汇总已写入 [data/merged_summary.json](data/merged_summary.json) 的 `source_summaries` 字段，可直接复算下表）。
 
 ### 3.1 采集节点与清洗统计
 
@@ -331,9 +331,6 @@ deepseek-request-compression-bench/
 │   ├── dense_levels.csv             # 31 级密集压缩明细（含 measured_on 列）
 │   ├── e2e_network_bench.json       # 统一版 5 轮 Suite A + 5 次重复 Suite B 实测数据
 │   └── e2e_network_summary.csv      # 由 export-e2e-csv.mjs 导出的 120 行明细（含 repeats 与 IQR）
-├── docs/
-│   ├── METHODOLOGY.md               # 详细方法论与口径边界说明
-│   └── TICKET_DRAFT.md              # 精简工单正文版
 └── tests/                           # 单元测试、回归测试、合成 fixture 与全仓隐私审计
 ```
 

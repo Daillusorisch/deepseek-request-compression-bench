@@ -49,7 +49,6 @@ src/dsh_compress_bench/
 └── report.py                    # Markdown / CSV / JSON 报告生成
 tests/                           # 单元测试、合成 fixture 端到端测试、隐私防泄漏审计测试
 data/                            # 仅允许提交脱敏后的聚合统计数字（JSON/CSV）
-docs/                            # 方法论文档与 DeepSeek 官方工单正文
 ```
 
 ## 4. 关键技术约定（必须遵守）
@@ -67,7 +66,7 @@ docs/                            # 方法论文档与 DeepSeek 官方工单正�
 
 ## 5. 隐私与脱敏红线（严禁违反）
 
-- **严禁**将任何真实用户的 `.jsonl` / `.jsonl.zstd` 原始日志、prompt/推理/工具输出原文、本地绝对路径、用户名、主机名、会话 UUID 或任务标题写入 `data/`、`docs/` 或 `tests/`。
+- **严禁**将任何真实用户的 `.jsonl` / `.jsonl.zstd` 原始日志、prompt/推理/工具输出原文、本地绝对路径、用户名、主机名、会话 UUID 或任务标题写入 `data/`、`tests/` 或顶层文档。
 - `tests/fixtures/` 中仅允许存放**完全人工合成**的小型示例日志。
 - 每次提交数据或文档前，必须运行 `uv run pytest`（含 `tests/test_privacy.py` 防泄漏断言测试）。
 
