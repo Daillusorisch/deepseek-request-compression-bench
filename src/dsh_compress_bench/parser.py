@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,6 +101,7 @@ class SessionScanSummary:
     is_subagent: bool = False
     is_seeded: bool = False
     inherited_cutoff_seq: int = -1
+    missing_seed_cutoff: bool = False
     total_events: int = 0
     total_assistant_steps: int = 0
     skipped_inherited_steps: int = 0
@@ -299,6 +301,7 @@ def _apply_surface_op(
     if isinstance(op, dict) and op.get("op") == "replace":
         start_seq = op.get("startSeq")
         end_seq = op.get("endSeq")
+        replaced_seqs: list[int] = []
         try:
             start_idx = surface_seqs.index(start_seq)
             end_idx = surface_seqs.index(end_seq)
@@ -309,6 +312,7 @@ def _apply_surface_op(
                 inserted = False
                 for s in surface_seqs:
                     if start_seq <= s <= end_seq:
+                        replaced_seqs.append(s)
                         if not inserted:
                             new_seqs.append(seq)
                             inserted = True
@@ -317,9 +321,16 @@ def _apply_surface_op(
                 if not inserted:
                     new_seqs.append(seq)
                 surface_seqs[:] = new_seqs
+                for old_s in replaced_seqs:
+                    if old_s != seq:
+                        messages_by_seq.pop(old_s, None)
             return
         if start_idx <= end_idx:
+            replaced_seqs = surface_seqs[start_idx : end_idx + 1]
             surface_seqs[start_idx : end_idx + 1] = [seq]
+            for old_s in replaced_seqs:
+                if old_s != seq:
+                    messages_by_seq.pop(old_s, None)
 
 
 def _find_inherited_cutoff(events: list[dict[str, Any]], is_seeded: bool) -> int:
@@ -361,6 +372,14 @@ def parse_session_steps(
     summary.is_subagent = delegation_depth > 0
     summary.is_seeded = is_seeded
     summary.inherited_cutoff_seq = inherited_cutoff
+    if is_seeded and inherited_cutoff < 0:
+        summary.missing_seed_cutoff = True
+        warnings.warn(
+            "分叉会话 (isSeeded=true) 缺失 session/end-seed(inherited=true) 事件，"
+            "无法剥离继承前缀（可能为截断日志）。",
+            UserWarning,
+            stacklevel=2,
+        )
     summary.total_events = len(events)
 
     surface_seqs: list[int] = []

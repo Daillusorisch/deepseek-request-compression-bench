@@ -180,7 +180,7 @@ def build_extreme_payload(
             len(json.dumps(probe_msgs, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         )
 
-    unique_used = 0
+    used_indices: set[int] = set()
     total_used = 0
     round_idx = 0
     pool_len = len(pool.unique_exchanges)
@@ -198,8 +198,7 @@ def build_extreme_payload(
             rewritten = _rewrite_tool_ids_unique(grp, suffix)
             assembled.extend(rewritten)
             total_used += 1
-            if round_idx == 0:
-                unique_used += 1
+            used_indices.add(i)
             approx_bytes += g_wire_len
             progressed = True
         round_idx += 1
@@ -216,11 +215,12 @@ def build_extreme_payload(
             rewritten = _rewrite_tool_ids_unique(pool.unique_exchanges[i], f"pad_{pad_idx}")
             assembled.extend(rewritten)
             total_used += 1
-            if total_used <= pool_len:
-                unique_used = min(pool_len, unique_used + 1)
+            used_indices.add(i)
             body, _ = build_dsh_request_body_from_parts(header, assembled, model=model_name)
             raw = serialize_dsh_payload(body)
         pad_idx += 1
+
+    unique_used = len(used_indices)
 
     # 独立 64KB 分块压缩作为“零跨块长距离冗余”保守下界
     chunk_size = 64 * 1024
@@ -237,6 +237,7 @@ def build_extreme_payload(
         "exchanges_total": total_used,
         "exchanges_unique": unique_used,
         "unique_exchange_ratio": round(unique_used / total_used, 4) if total_used > 0 else 0.0,
+        "pool_covered_target": pool.total_unique_bytes >= target_bytes,
         "chunk_64k_independent_lower_bound": {
             "gzip_6_bytes": chunk_gzip6,
             "gzip_6_saving_pct": round((1.0 - chunk_gzip6 / len(raw)) * 100.0, 2),

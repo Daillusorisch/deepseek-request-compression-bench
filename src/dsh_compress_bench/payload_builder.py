@@ -47,7 +47,7 @@ def _parse_tool_input(raw_args: Any) -> dict[str, Any]:
 
 
 def _extract_replay_signatures(message: dict[str, Any], target_model: str) -> dict[int, str]:
-    """提取同模型 deepseek-messages 原生 thinking signature（若有）。"""
+    """提取同模型 deepseek-messages 原生 thinking signature（对齐官方 validateReplay 校验）。"""
     src = message.get("source")
     if not isinstance(src, dict) or src.get("kind") != "model":
         return {}
@@ -62,11 +62,17 @@ def _extract_replay_signatures(message: dict[str, Any], target_model: str) -> di
     if resp.get("model") != target_model:
         return {}
     blocks = replay.get("blocks")
-    if not isinstance(blocks, list):
+    content = message.get("content")
+    if not isinstance(blocks, list) or not isinstance(content, list) or len(blocks) != len(content):
         return {}
     sigs: dict[int, str] = {}
-    for idx, blk in enumerate(blocks):
-        if isinstance(blk, dict) and blk.get("type") == "reasoning" and isinstance(blk.get("signature"), str):
+    for idx, (blk, content_blk) in enumerate(zip(blocks, content)):
+        if not isinstance(blk, dict) or not isinstance(content_blk, dict):
+            return {}
+        btype = blk.get("type")
+        if btype != content_blk.get("type") or btype not in ("text", "reasoning", "tool-call"):
+            return {}
+        if btype == "reasoning" and isinstance(blk.get("signature"), str):
             sigs[idx] = blk["signature"]
     return sigs
 

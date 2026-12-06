@@ -198,6 +198,8 @@ def _analyze_single_session_worker(
                 bpt_samples.append(bpt)
 
         cr = step.usage.cache_read_tokens
+        # 若单步缺失 usage.promptTokens 但存在 cacheReadTokens，回退以估算值作为分母防止命中率失真
+        reported_pt = pt if pt > 0 else (effective_pt if cr > 0 else 0)
         out_tok = step.usage.output_tokens
 
         bname = classify_context_bucket(effective_pt)
@@ -206,7 +208,7 @@ def _analyze_single_session_worker(
         if step.is_subagent:
             b_acc["subagent_requests"] += 1
         b_acc["raw_bytes"] += raw_len
-        b_acc["prompt_tokens"] += pt
+        b_acc["prompt_tokens"] += reported_pt
         b_acc["cache_read_tokens"] += cr
         b_acc["output_tokens"] += out_tok
         for k, v in sizes.items():
@@ -218,7 +220,7 @@ def _analyze_single_session_worker(
         if step.is_subagent:
             r_acc["subagent_requests"] += 1
         r_acc["raw_bytes"] += raw_len
-        r_acc["prompt_tokens"] += pt
+        r_acc["prompt_tokens"] += reported_pt
         r_acc["cache_read_tokens"] += cr
         r_acc["output_tokens"] += out_tok
         for k, v in sizes.items():
@@ -232,7 +234,7 @@ def _analyze_single_session_worker(
         if step.is_subagent:
             f_acc["subagent_requests"] += 1
         f_acc["raw_bytes"] += raw_len
-        f_acc["prompt_tokens"] += pt
+        f_acc["prompt_tokens"] += reported_pt
         f_acc["cache_read_tokens"] += cr
         f_acc["output_tokens"] += out_tok
         for k, v in sizes.items():
@@ -259,7 +261,7 @@ def _analyze_single_session_worker(
             sess_peak_raw = raw_len
         if effective_pt > sess_peak_prompt:
             sess_peak_prompt = effective_pt
-        sess_prompt_total += pt
+        sess_prompt_total += reported_pt
         sess_cache_read_total += cr
         sess_output_total += out_tok
 
@@ -501,7 +503,10 @@ def analyze_sessions_directory(
                 )
             )
     else:
-        with ProcessPoolExecutor(max_workers=min(max_workers, len(ordered_discovered))) as ex:
+        active_workers = min(max_workers, len(ordered_discovered))
+        # 按总核数均分每进程内部压缩线程，防止大文件分支出现进程×线程超订阅
+        max_inner_per_worker = max(1, cpu_total // max(1, active_workers))
+        with ProcessPoolExecutor(max_workers=active_workers) as ex:
             futs = [
                 ex.submit(
                     _analyze_single_session_worker,
@@ -514,9 +519,9 @@ def analyze_sessions_directory(
                     population_gzip_levels,
                     population_zstd_levels,
                     inner_threads=(
-                        min(16, max(8, cpu_total // 2))
+                        min(8, max_inner_per_worker)
                         if ds.file_size_bytes >= 15 * 1024 * 1024
-                        else (max(2, inner_threads) if ds.file_size_bytes >= 4 * 1024 * 1024 else 1)
+                        else (min(2, max_inner_per_worker) if ds.file_size_bytes >= 4 * 1024 * 1024 else 1)
                     ),
                 )
                 for ds in ordered_discovered
@@ -757,7 +762,7 @@ def _assemble_report_dict(
     sess_steps = [r["steps"] for r in session_rows]
     sess_peaks = [r["peak_prompt_tokens"] for r in session_rows]
 
-    return {
+    report = {
         "schema_version": 1,
         "tool_version": __version__,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -817,6 +822,20 @@ def _assemble_report_dict(
             "session_rows": session_rows,
         },
     }
+    _assert_no_internal_keys(report)
+    return report
+
+
+def _assert_no_internal_keys(obj: Any) -> None:
+    """递归校验最终组装的脱敏报告中绝不含任何 `_internal_*` 调试/路径键。"""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str) and k.startswith("_internal_"):
+                raise AssertionError(f"检测到禁止进入脱敏报告的内部字段: {k}")
+            _assert_no_internal_keys(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_no_internal_keys(item)
 
 
 def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:

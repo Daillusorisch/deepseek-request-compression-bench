@@ -65,14 +65,39 @@ def open_zstd_read(path: str | Path) -> Iterator[BinaryIO]:
             yield io.BufferedReader(reader)
         return
 
-    proc = subprocess.Popen(
-        ["zstd", "-dc", str(p)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", str(p)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "未找到可用的 zstd Python 后端（Python 3.14+ 或 zstandard 包），且系统 PATH 中不存在 `zstd` 可执行文件。"
+        ) from exc
     assert proc.stdout is not None
+    assert proc.stderr is not None
+    user_exc: BaseException | None = None
     try:
         yield proc.stdout
+    except BaseException as exc:
+        user_exc = exc
+        raise
     finally:
         proc.stdout.close()
-        proc.wait()
+        stderr_bytes = b""
+        if user_exc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
+        else:
+            stderr_bytes = proc.stderr.read()
+            proc.stderr.close()
+            rc = proc.wait()
+            if rc != 0:
+                err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"zstd 解压子进程失败 (exit={rc}): {err_msg or '未知错误'}")
