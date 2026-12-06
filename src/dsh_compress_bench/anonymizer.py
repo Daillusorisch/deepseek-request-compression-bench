@@ -464,6 +464,9 @@ def _build_corpus_pool_from_sessions(
 
 def _resolve_git_commit() -> str:
     """尝试获取当前仓库短 commit hash（用于结果溯源，失败时返回 unknown）。"""
+    env_commit = os.environ.get("DSH_BENCH_GIT_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
     repo_root = Path(__file__).resolve().parents[2]
     try:
         out = subprocess.check_output(

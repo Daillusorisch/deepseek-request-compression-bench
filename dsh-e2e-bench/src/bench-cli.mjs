@@ -13,10 +13,10 @@
  *    （P50 = 277 ms、P90 = 459 ms，以及 1,000 ms 保守长上下文对照）精确计算真实总 TTFT 降幅。
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { cpus, platform, arch } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
@@ -26,8 +26,27 @@ import * as dshDeepSeekApiKey from "@deepseek-ai/dsh-llm-deepseek-api-key";
 import RequestCompressionService from "./plugin-request-compression.mjs";
 import { createEphemeralLocalCert } from "./self-signed-cert.mjs";
 import { startTcpShaperProxy } from "./tcp-shaper-proxy.mjs";
+import { writeE2eSummaryCsv } from "./export-e2e-csv.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "../..");
+
+function resolveGitCommit() {
+  if (process.env.DSH_BENCH_GIT_COMMIT && process.env.DSH_BENCH_GIT_COMMIT.trim()) {
+    return process.env.DSH_BENCH_GIT_COMMIT.trim();
+  }
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3000,
+    })
+      .toString("utf8")
+      .trim();
+  } catch {
+    return "unknown";
+  }
+}
 
 // DeepSeek 官方 DeepInfer 公布的 DeepSeek-V4.1-Flash 推理 TTFT（~98K 输入，~97.2% Cache 命中）
 // 以及长上下文高负载保守参考值
@@ -298,9 +317,11 @@ export async function runRealE2eBenchmark({
   networkProfiles = DEFAULT_NETWORK_PROFILES,
   suiteARounds = null,
   suiteAConcurrency = null,
+  suiteBRepeats = null,
   skipSuiteB = false,
   mergeSuiteBFrom = null,
   outputPath = null,
+  csvOutputPath = null,
 } = {}) {
   if (!cpuCodecs.some((c) => c.name === "none")) {
     throw new Error("cpuCodecs 必须包含 `none` 明文基线档位");
@@ -311,6 +332,7 @@ export async function runRealE2eBenchmark({
 
   const rounds = suiteARounds ?? (quick ? 2 : 5);
   const concurrency = suiteAConcurrency ?? (quick ? 2 : 4);
+  const netRepeats = suiteBRepeats ?? (quick ? 1 : 5);
   const inputs = loadInputs(inputDir, quick);
   const cert = createEphemeralLocalCert();
   const srv = await spawnMockServer(cert);
@@ -531,12 +553,9 @@ export async function runRealE2eBenchmark({
             ctxNet.requestCompression.clearRecords();
             ctxNet.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
 
-            // 按实际预期线上传输耗时动态选择重复次数（>5s 测 1 次，1.5-5s 测 2 次，<1.5s 测 3 次）
             const probeRawBytes =
               serverCpuBench.find((x) => x.scenario === payload.label)?.raw_bytes ?? 1_000_000;
-            const estBytes = codec.name === "none" ? probeRawBytes : probeRawBytes * 0.27;
-            const estWireSec = (estBytes * 8) / (prof.uplinkMbps * 1_000_000);
-            const repeats = quick ? 1 : estWireSec >= 5 ? 1 : estWireSec >= 1.5 ? 2 : 3;
+            const repeats = Math.max(1, netRepeats);
 
             const ttftSamples = [];
             const upCipherSamples = [];
@@ -550,6 +569,8 @@ export async function runRealE2eBenchmark({
             }
 
             const recs = ctxNet.requestCompression.getRecords();
+            const ttftP25 = round(percentile(ttftSamples, 25), 2);
+            const ttftP75 = round(percentile(ttftSamples, 75), 2);
             codecEntries[codec.name] = {
               repeats,
               raw_bytes: recs[0]?.rawBytes ?? probeRawBytes,
@@ -557,6 +578,11 @@ export async function runRealE2eBenchmark({
               tls_l4_cipher_bytes: Math.round(median(upCipherSamples)),
               client_compress_ms: round(median(recs.map((x) => x.compressMs)), 3),
               measured_dsh_net_ttft_ms: round(median(ttftSamples), 2),
+              measured_dsh_net_ttft_p25_ms: ttftP25,
+              measured_dsh_net_ttft_p75_ms: ttftP75,
+              measured_dsh_net_ttft_iqr_ms: round(ttftP75 - ttftP25, 2),
+              measured_dsh_net_ttft_min_ms: round(Math.min(...ttftSamples), 2),
+              measured_dsh_net_ttft_max_ms: round(Math.max(...ttftSamples), 2),
             };
           }
 
@@ -588,6 +614,7 @@ export async function runRealE2eBenchmark({
 
     const report = {
       schema_version: 1,
+      git_commit: resolveGitCommit(),
       anonymized: true,
       generated_at_utc: new Date().toISOString(),
       measured_on: hostLabel,
@@ -598,7 +625,7 @@ export async function runRealE2eBenchmark({
           dsh_llm: "0.2.2-rc.5",
           dsh_llm_deepseek: "0.2.2-rc.5",
           dsh_llm_deepseek_api_key: "0.2.2-rc.5",
-          custom_plugin: "dsh-request-compression (Cordis Service)",
+          custom_plugin: "dsh-request-compression (Cordis Service, async node:zlib)",
         },
         transport: "Node.js native fetch (undici) + OpenSSL TLS 1.3 + Layer-4 TCP Shaper",
         node_version: process.version,
@@ -614,6 +641,9 @@ export async function runRealE2eBenchmark({
     if (outputPath) {
       mkdirSync(dirname(outputPath), { recursive: true });
       writeFileSync(outputPath, JSON.stringify(report, null, 2) + "\n", "utf8");
+    }
+    if (csvOutputPath) {
+      writeE2eSummaryCsv(report, csvOutputPath);
     }
     return report;
   } finally {
@@ -641,9 +671,11 @@ if (process.argv[1] && process.argv[1].endsWith("bench-cli.mjs")) {
   let inputDir = null;
   let hostLabel = "local";
   let outputPath = null;
+  let csvOutputPath = null;
   let quick = false;
   let suiteARounds = null;
   let suiteAConcurrency = null;
+  let suiteBRepeats = null;
   let skipSuiteB = false;
   let mergeSuiteBFrom = null;
 
@@ -651,16 +683,18 @@ if (process.argv[1] && process.argv[1].endsWith("bench-cli.mjs")) {
     if (args[i] === "--input-dir") inputDir = args[++i];
     else if (args[i] === "--host-label") hostLabel = args[++i];
     else if (args[i] === "--output" || args[i] === "-o") outputPath = args[++i];
+    else if (args[i] === "--csv-out") csvOutputPath = args[++i];
     else if (args[i] === "--quick") quick = true;
     else if (args[i] === "--suite-a-rounds") suiteARounds = Number(args[++i]);
     else if (args[i] === "--suite-a-concurrency") suiteAConcurrency = Number(args[++i]);
+    else if (args[i] === "--suite-b-repeats") suiteBRepeats = Number(args[++i]);
     else if (args[i] === "--skip-suite-b") skipSuiteB = true;
     else if (args[i] === "--merge-suite-b") {
       skipSuiteB = true;
       mergeSuiteBFrom = args[++i];
     } else if (args[i] === "--help" || args[i] === "-h") {
       console.log(
-        "Usage: node src/bench-cli.mjs [--input-dir <dir>] [--host-label <label>] [--output <file.json>] [--quick] [--suite-a-rounds N] [--suite-a-concurrency N] [--skip-suite-b] [--merge-suite-b <prev.json>]"
+        "Usage: node src/bench-cli.mjs [--input-dir <dir>] [--host-label <label>] [--output <file.json>] [--csv-out <file.csv>] [--quick] [--suite-a-rounds N] [--suite-a-concurrency N] [--suite-b-repeats N] [--skip-suite-b] [--merge-suite-b <prev.json>]"
       );
       process.exit(0);
     }
@@ -670,9 +704,11 @@ if (process.argv[1] && process.argv[1].endsWith("bench-cli.mjs")) {
     inputDir,
     hostLabel,
     outputPath,
+    csvOutputPath,
     quick,
     suiteARounds,
     suiteAConcurrency,
+    suiteBRepeats,
     skipSuiteB,
     mergeSuiteBFrom,
   });
