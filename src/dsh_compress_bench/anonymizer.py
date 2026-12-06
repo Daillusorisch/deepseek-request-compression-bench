@@ -878,6 +878,11 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     best_extreme_suite: list[dict[str, Any]] = []
 
     for rep in reports:
+        rep_pop = rep.get("population_levels") or {}
+        if list(rep_pop.get("gzip", [])) != pop_gzip or list(rep_pop.get("zstd", [])) != pop_zstd:
+            raise ValueError("待合并报告的 population_levels 不一致，无法直接合并。")
+        if "_merge_state" not in rep or not isinstance(rep["_merge_state"], dict):
+            raise ValueError("待合并报告缺少 `_merge_state`（可能已通过 --strip-merge-state 剥离），无法合并。")
         host_labels.extend(rep.get("sources", []))
         hw_profiles.update(rep.get("hardware_profiles", {}))
         ov = rep["overview"]
