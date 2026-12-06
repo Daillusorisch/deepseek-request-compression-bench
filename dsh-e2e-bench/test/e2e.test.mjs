@@ -22,6 +22,7 @@ test("真实 dsh 网络栈（TLS 1.3 + TCP 限速代理 + 服务端 OS CPU）快
     ],
     networkProfiles: [
       { id: "home-10m", label: "10 Mbps / 30ms RTT", uplinkMbps: 10, downlinkMbps: 100, rttMs: 30 },
+      { id: "office-50m", label: "50 Mbps / 15ms RTT", uplinkMbps: 50, downlinkMbps: 500, rttMs: 15 },
     ],
   });
 
@@ -32,11 +33,16 @@ test("真实 dsh 网络栈（TLS 1.3 + TCP 限速代理 + 服务端 OS CPU）快
   // 校验 700K 在 10 Mbps + 30ms RTT 下，开启 zstd:3 后实测真实网络栈耗时显著下降
   const s700 = report.network_shaping_e2e_bench.find((x) => x.scenario === "700K");
   assert.ok(s700);
-  const p10 = s700.profiles[0];
+  const p10 = s700.profiles.find((p) => p.profile_id === "home-10m");
   const rawMs = p10.codecs["none"].measured_dsh_net_ttft_ms;
   const z3Ms = p10.codecs["zstd:3"].measured_dsh_net_ttft_ms;
   assert.ok(rawMs > 1000, `700K 未压缩在 10Mbps 下应 > 1000ms，实测 ${rawMs}ms`);
   assert.ok(z3Ms < rawMs * 0.5, `700K zstd:3 应显著快于未压缩，实测 ${z3Ms}ms vs ${rawMs}ms`);
   assert.ok(p10.codecs["zstd:3"].tls_l4_cipher_bytes < p10.codecs["none"].tls_l4_cipher_bytes * 0.4);
   assert.ok(p10.codecs["zstd:3"].true_e2e_ttft.deepinfer_v41_flash_p50_ms.ttft_reduction_pct > 40);
+
+  // 校验高带宽 50 Mbps 不会因 BDP 饥饿掉速：700K (~2.4MB) 理论耗时 ~384ms + 15ms RTT ≈ 400ms，实测应在 600ms 以内
+  const p50 = s700.profiles.find((p) => p.profile_id === "office-50m");
+  const raw50Ms = p50.codecs["none"].measured_dsh_net_ttft_ms;
+  assert.ok(raw50Ms >= 360 && raw50Ms <= 600, `50 Mbps 700K 明文耗时应贴近理论 ~400ms，实测 ${raw50Ms}ms`);
 });

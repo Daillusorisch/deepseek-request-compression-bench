@@ -81,15 +81,19 @@ function round(v, digits = 3) {
 
 function spawnMockServer(cert) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(__dirname, "https-mock-server.mjs")], {
-      env: {
-        ...process.env,
-        DSH_BENCH_KEY_PATH: cert.keyPath,
-        DSH_BENCH_CERT_PATH: cert.certPath,
-        DSH_BENCH_PORT: "0",
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawn(
+      process.execPath,
+      ["--expose-gc", join(__dirname, "https-mock-server.mjs")],
+      {
+        env: {
+          ...process.env,
+          DSH_BENCH_KEY_PATH: cert.keyPath,
+          DSH_BENCH_CERT_PATH: cert.certPath,
+          DSH_BENCH_PORT: "0",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
     let stderr = "";
     child.stderr.on("data", (d) => {
       stderr += d.toString();
@@ -318,14 +322,14 @@ export async function runRealE2eBenchmark({
       const probeRec = ctxDirect.requestCompression.getRecords()[0];
       const rawBytes = probeRec.rawBytes;
 
-      // 根据载荷大小自适应批量次数，确保服务端 OS CPU 累积时间足够消除采样量化噪声
+      // 增大批次并先做 2 次热身 + 清理 GC，显著压低 V8 内存波动噪声
       const batchRuns = quick
         ? 3
         : rawBytes >= 10 * 1024 * 1024
-          ? 6
+          ? 8
           : rawBytes >= 5 * 1024 * 1024
-            ? 10
-            : 16;
+            ? 12
+            : 20;
 
       const codecRows = [];
       let baselineServerCpuMs = null;
@@ -334,7 +338,8 @@ export async function runRealE2eBenchmark({
         ctxDirect.requestCompression.clearRecords();
         ctxDirect.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
 
-        // 1 次热身（复用 TLS/V8 JIT）
+        // 2 次热身，确保 V8 JIT 与 TLS 通道完全稳定
+        await runSingleDshCall(ctxDirect, payload);
         await runSingleDshCall(ctxDirect, payload);
         ctxDirect.requestCompression.clearRecords();
 
@@ -374,6 +379,7 @@ export async function runRealE2eBenchmark({
           server_os_cpu_sys_ms_per_req: metrics.cpuSystemMsPerRequest,
           server_delta_cpu_vs_none_ms: deltaCpu,
           server_avg_decompress_ms: metrics.avgDecompressMs ?? 0,
+          server_avg_utf8_ms: metrics.avgUtf8Ms ?? 0,
           server_avg_json_parse_ms: metrics.avgJsonParseMs,
           server_avg_recv_decomp_ms: metrics.avgRecvDecompMs,
           tls_protocol: metrics.lastRequest?.tlsProtocol ?? null,

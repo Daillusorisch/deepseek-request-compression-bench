@@ -1,13 +1,13 @@
 /**
  * Layer-4 真实 TCP 密文限速与 RTT 传播延迟代理（不终结 TLS！）。
  *
- * 工作机制：
- * - 监听本地 TCP 端口，将来自客户端（Node.js Undici + TLS 1.3）的原始加密 TCP 字节流
- *   原样转发至上游 HTTPS (TLS 1.3) 服务端；
- * - 上行方向按严格令牌桶速率（`uplinkMbps`）切分为 16KB 块逐块放行，并叠加单向传播延迟
- *   （`rttMs / 2`），当待发队列超过高水位时对客户端 socket 调用 `pause()`，将真实的
- *   TCP 流控背压传导至内核 TCP 窗口与客户端 `fetch`；
- * - 下行方向同样施加单向传播延迟（`rttMs / 2`），使 TLS 握手与 HTTP 请求-响应完整经历真实 RTT；
+ * 校准要点：
+ * - 不终结 TLS，直接转发加密的 TLS 1.3 TCP 字节流；
+ * - 使用精确浮点虚拟发包时钟（virtual clock），避免 OS 定时器 1ms 量化误差累积；
+ *   每次唤醒批量放行所有已到期（`releaseAt <= now`）的分片，确保 5/10/20/50/100 Mbps
+ *   全档位长期有效吞吐紧贴标称速率；
+ * - 背压高水位按 `max(256 KB, 4 × (rate × (oneWay + 30ms)))` 动态随 BDP 伸缩，
+ *   防止高带宽（50/100 Mbps）下因固定小缓冲导致管道饥饿；
  * - 精确统计 Layer-4 真实传输的加密密文字节数（含 TLS 记录头、MAC 与 HTTP 头）。
  */
 
@@ -15,19 +15,38 @@ import net from "node:net";
 import { performance } from "node:perf_hooks";
 
 const CHUNK_SIZE = 16 * 1024;
-const HIGH_WATER_BYTES = 64 * 1024;
+const MIN_HIGH_WATER_BYTES = 256 * 1024;
+
+function computeHighWaterBytes(rateMbps, oneWayMs) {
+  if (!rateMbps || rateMbps <= 0) return MIN_HIGH_WATER_BYTES;
+  const bytesPerSec = (rateMbps * 1_000_000) / 8;
+  const windowSec = (Math.max(0, oneWayMs) + 30) / 1000;
+  return Math.max(MIN_HIGH_WATER_BYTES, Math.ceil(bytesPerSec * windowSec * 4));
+}
 
 function createPacedPipe(src, dst, getRateMbps, getOneWayMs, onBytes) {
   let queue = [];
+  let headIdx = 0;
   let queuedBytes = 0;
-  let nextReleaseAt = 0;
+  let nextSerialAt = 0;
   let timer = null;
   let ended = false;
   let paused = false;
 
+  function queueLength() {
+    return queue.length - headIdx;
+  }
+
+  function compactIfNeeded() {
+    if (headIdx > 256 && headIdx * 2 >= queue.length) {
+      queue = queue.slice(headIdx);
+      headIdx = 0;
+    }
+  }
+
   function scheduleDrain() {
     if (timer !== null) return;
-    if (queue.length === 0) {
+    if (queueLength() === 0) {
       if (ended && !dst.destroyed) {
         dst.end();
       }
@@ -35,22 +54,25 @@ function createPacedPipe(src, dst, getRateMbps, getOneWayMs, onBytes) {
     }
 
     const now = performance.now();
-    const head = queue[0];
-    const waitMs = Math.max(0, head.releaseAt - now);
+    const head = queue[headIdx];
+    const waitMs = head.releaseAt - now;
 
-    if (waitMs <= 0.5) {
-      while (queue.length > 0 && queue[0].releaseAt <= performance.now() + 0.5) {
-        const item = queue.shift();
+    if (waitMs <= 0.25) {
+      while (queueLength() > 0 && queue[headIdx].releaseAt <= performance.now() + 0.25) {
+        const item = queue[headIdx++];
         queuedBytes -= item.buf.byteLength;
         if (!dst.destroyed) {
           dst.write(item.buf);
         }
       }
-      if (paused && queuedBytes < HIGH_WATER_BYTES / 2 && !src.destroyed) {
+      compactIfNeeded();
+
+      const hwm = computeHighWaterBytes(getRateMbps(), getOneWayMs());
+      if (paused && queuedBytes < hwm / 2 && !src.destroyed) {
         paused = false;
         src.resume();
       }
-      if (queue.length > 0) {
+      if (queueLength() > 0) {
         scheduleDrain();
       } else if (ended && !dst.destroyed) {
         dst.end();
@@ -58,10 +80,11 @@ function createPacedPipe(src, dst, getRateMbps, getOneWayMs, onBytes) {
       return;
     }
 
+    const delayMs = waitMs <= 2 ? 1 : Math.floor(waitMs);
     timer = setTimeout(() => {
       timer = null;
       scheduleDrain();
-    }, Math.ceil(waitMs));
+    }, delayMs);
   }
 
   src.on("data", (buf) => {
@@ -78,14 +101,16 @@ function createPacedPipe(src, dst, getRateMbps, getOneWayMs, onBytes) {
     for (let offset = 0; offset < buf.byteLength; offset += CHUNK_SIZE) {
       const slice = buf.subarray(offset, Math.min(offset + CHUNK_SIZE, buf.byteLength));
       const serMs = rateMbps > 0 ? (slice.byteLength * 8) / (rateMbps * 1000) : 0;
-      const base = Math.max(now, nextReleaseAt);
-      nextReleaseAt = base + serMs;
-      const releaseAt = nextReleaseAt + oneWayMs;
+      // 仅在链路真正空闲时对齐当前时钟；连续发包严格按浮点 serMs 递推，消除定时器漂移
+      const startAt = now > nextSerialAt ? now : nextSerialAt;
+      nextSerialAt = startAt + serMs;
+      const releaseAt = nextSerialAt + oneWayMs;
       queue.push({ buf: slice, releaseAt });
       queuedBytes += slice.byteLength;
     }
 
-    if (!paused && queuedBytes >= HIGH_WATER_BYTES && !src.destroyed) {
+    const hwm = computeHighWaterBytes(rateMbps, oneWayMs);
+    if (!paused && queuedBytes >= hwm && !src.destroyed) {
       paused = true;
       src.pause();
     }

@@ -117,6 +117,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
   let totalWireBytes = 0;
   let totalRawBytes = 0;
   let totalJsonParseMs = 0;
+  let totalUtf8Ms = 0;
   let totalDecompressMs = 0;
   let totalRecvDecompMs = 0;
   let lastRequest = null;
@@ -141,12 +142,17 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
         }
 
         if (req.method === "POST" && req.url === "/__reset") {
+          // 若以 --expose-gc 启动，先清理历史堆内存再记基线，消除跨批次 V8 GC 漂移
+          if (typeof globalThis.gc === "function") {
+            globalThis.gc();
+          }
           baselineCpu = process.cpuUsage();
           baselineWallMs = performance.now();
           requestCount = 0;
           totalWireBytes = 0;
           totalRawBytes = 0;
           totalJsonParseMs = 0;
+          totalUtf8Ms = 0;
           totalDecompressMs = 0;
           totalRecvDecompMs = 0;
           lastRequest = null;
@@ -175,6 +181,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
               cpuUserMsPerRequest: requestCount > 0 ? Number((userMs / requestCount).toFixed(4)) : 0,
               cpuSystemMsPerRequest: requestCount > 0 ? Number((systemMs / requestCount).toFixed(4)) : 0,
               avgJsonParseMs: requestCount > 0 ? Number((totalJsonParseMs / requestCount).toFixed(4)) : 0,
+              avgUtf8Ms: requestCount > 0 ? Number((totalUtf8Ms / requestCount).toFixed(4)) : 0,
               avgDecompressMs: requestCount > 0 ? Number((totalDecompressMs / requestCount).toFixed(4)) : 0,
               avgRecvDecompMs: requestCount > 0 ? Number((totalRecvDecompMs / requestCount).toFixed(4)) : 0,
               lastRequest,
@@ -186,9 +193,13 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
         if (req.method === "POST" && req.url && req.url.endsWith("/messages")) {
           const { encoding, wireBytes, rawBuf, recvWireMs, decompressMs, recvAndDecompressMs } =
             await readAndDecompressBody(req);
+          const tUtf0 = performance.now();
+          const rawStr = rawBuf.toString("utf8");
           const tParse0 = performance.now();
-          const parsed = JSON.parse(rawBuf.toString("utf8"));
-          const jsonParseMs = performance.now() - tParse0;
+          const parsed = JSON.parse(rawStr);
+          const tParse1 = performance.now();
+          const utf8Ms = tParse0 - tUtf0;
+          const jsonParseMs = tParse1 - tParse0;
 
           const tlsCipher = req.socket?.getCipher?.() ?? null;
           const tlsProtocol = req.socket?.getProtocol?.() ?? null;
@@ -196,6 +207,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
           requestCount += 1;
           totalWireBytes += wireBytes;
           totalRawBytes += rawBuf.byteLength;
+          totalUtf8Ms += utf8Ms;
           totalJsonParseMs += jsonParseMs;
           totalDecompressMs += decompressMs;
           totalRecvDecompMs += recvAndDecompressMs;
@@ -207,6 +219,7 @@ export function startHttpsMockServer({ keyPem, certPem, host = "127.0.0.1", port
             model: parsed.model ?? "",
             recvWireMs: Number(recvWireMs.toFixed(4)),
             decompressMs: Number(decompressMs.toFixed(4)),
+            utf8Ms: Number(utf8Ms.toFixed(4)),
             recvAndDecompressMs: Number(recvAndDecompressMs.toFixed(4)),
             jsonParseMs: Number(jsonParseMs.toFixed(4)),
             tlsProtocol,
