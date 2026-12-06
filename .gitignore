@@ -11,7 +11,9 @@ build/
 *.jsonl
 *.jsonl.zstd
 *.zstd
-!tests/fixtures/*.jsonl.zstd
+!tests/fixtures/
+!tests/fixtures/**
+!tests/fixtures/**/*.jsonl.zstd
 raw/
 private/
 scratch/

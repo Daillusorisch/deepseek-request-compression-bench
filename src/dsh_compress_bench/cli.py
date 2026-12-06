@@ -1,4 +1,4 @@
-"""dsh-compress-bench 命令行入口。"""
+"""dsh-compress-bench 命令行入口（支持 analyze / merge / report / scan / check-model）。"""
 
 from __future__ import annotations
 
@@ -6,10 +6,25 @@ import argparse
 import json
 from collections import Counter
 from collections.abc import Sequence
+from pathlib import Path
 
 from . import __version__
+from .anonymizer import analyze_sessions_directory, merge_reports
+from .compressor import (
+    DENSE_GZIP_LEVELS,
+    DENSE_ZSTD_LEVELS,
+    POPULATION_GZIP_LEVELS,
+    POPULATION_ZSTD_LEVELS,
+)
 from .model_filter import ModelFilter
 from .parser import SessionScanSummary, discover_session_files, parse_session_steps
+from .report import export_csv_tables, render_markdown_report
+
+
+def _parse_int_list(raw: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
+    if not raw:
+        return default
+    return tuple(int(x.strip()) for x in raw.split(",") if x.strip())
 
 
 def _cmd_check_model(args: argparse.Namespace) -> int:
@@ -80,6 +95,84 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_outputs(
+    report: dict,
+    output_json: str | None,
+    markdown_path: str | None,
+    csv_dir: str | None,
+    strip_merge_state: bool = False,
+) -> None:
+    to_save = dict(report)
+    if strip_merge_state:
+        to_save.pop("_merge_state", None)
+
+    if output_json:
+        out_p = Path(output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(to_save, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    md = render_markdown_report(report)
+    if markdown_path:
+        md_p = Path(markdown_path)
+        md_p.parent.mkdir(parents=True, exist_ok=True)
+        md_p.write_text(md, encoding="utf-8")
+
+    if csv_dir:
+        export_csv_tables(report, csv_dir)
+
+    if not output_json and not markdown_path:
+        print(md)
+
+
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    sessions_dir = Path(args.sessions_dir).expanduser()
+    report = analyze_sessions_directory(
+        sessions_dir=sessions_dir,
+        host_label=args.host_label,
+        model_config_path=args.model_config,
+        include_all_models=args.include_all_models,
+        workers=args.workers,
+        population_gzip_levels=_parse_int_list(args.population_gzip_levels, POPULATION_GZIP_LEVELS),
+        population_zstd_levels=_parse_int_list(args.population_zstd_levels, POPULATION_ZSTD_LEVELS),
+        dense_gzip_levels=_parse_int_list(args.dense_gzip_levels, DENSE_GZIP_LEVELS),
+        dense_zstd_levels=_parse_int_list(args.dense_zstd_levels, DENSE_ZSTD_LEVELS),
+        run_dense_anchors=not args.skip_dense_anchors,
+        with_extreme=args.with_extreme,
+    )
+    _write_outputs(
+        report,
+        output_json=args.output,
+        markdown_path=args.markdown,
+        csv_dir=args.csv_dir,
+        strip_merge_state=args.strip_merge_state,
+    )
+    return 0
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.inputs]
+    merged = merge_reports(reports)
+    _write_outputs(
+        merged,
+        output_json=args.output,
+        markdown_path=args.markdown,
+        csv_dir=args.csv_dir,
+        strip_merge_state=args.strip_merge_state,
+    )
+    return 0
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    report = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    _write_outputs(
+        report,
+        output_json=None,
+        markdown_path=args.markdown,
+        csv_dir=args.csv_dir,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """构建顶层命令行解析器。"""
     parser = argparse.ArgumentParser(
@@ -94,31 +187,93 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command")
 
+    # analyze（面向运行人员的主入口）
+    p_ana = sub.add_parser(
+        "analyze",
+        help="一键分析本地 dsh 会话日志并输出完全脱敏的压缩带宽与 CPU 统计报告",
+    )
+    p_ana.add_argument(
+        "--sessions-dir",
+        default=str(Path.home() / ".dsh" / "sessions"),
+        help="dsh sessions 目录路径（默认 ~/.dsh/sessions）",
+    )
+    p_ana.add_argument(
+        "--host-label",
+        default="local",
+        help="匿名节点标签（如 host-a / dev-linux，避免填写真实主机名）",
+    )
+    p_ana.add_argument("--output", "-o", default=None, help="脱敏统计 JSON 输出路径")
+    p_ana.add_argument("--markdown", "-m", default=None, help="Markdown 报告输出路径")
+    p_ana.add_argument("--csv-dir", default=None, help="CSV 明细表导出目录")
+    p_ana.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
+    p_ana.add_argument(
+        "--include-all-models",
+        action="store_true",
+        help="统计所有模型（默认仅统计 DeepSeek 系列模型）",
+    )
+    p_ana.add_argument("--workers", type=int, default=None, help="并行进程数（默认自动检测）")
+    p_ana.add_argument(
+        "--with-extreme",
+        action="store_true",
+        help="同时基于跨会话去重语料构造 700K/1M/2M/5M 极限上下文压测",
+    )
+    p_ana.add_argument(
+        "--skip-dense-anchors",
+        action="store_true",
+        help="跳过各上下文分桶真实锚点的 31 级密集 CPU 压测（仅跑全量流量统计）",
+    )
+    p_ana.add_argument("--population-gzip-levels", default=None, help="全量扫描 gzip 等级，逗号分隔")
+    p_ana.add_argument("--population-zstd-levels", default=None, help="全量扫描 zstd 等级，逗号分隔")
+    p_ana.add_argument("--dense-gzip-levels", default=None, help="密集扫描 gzip 等级，逗号分隔")
+    p_ana.add_argument("--dense-zstd-levels", default=None, help="密集扫描 zstd 等级，逗号分隔")
+    p_ana.add_argument(
+        "--strip-merge-state",
+        action="store_true",
+        help="导出最终公开 JSON 时移除内部合并直方图状态以精简体积",
+    )
+    p_ana.set_defaults(func=_cmd_analyze)
+
+    # merge
+    p_merge = sub.add_parser(
+        "merge",
+        help="精确合并多台主机各自导出的脱敏统计 JSON 报告",
+    )
+    p_merge.add_argument("inputs", nargs="+", help="待合并的脱敏 JSON 文件路径列表")
+    p_merge.add_argument("--output", "-o", required=True, help="合并后的脱敏 JSON 输出路径")
+    p_merge.add_argument("--markdown", "-m", default=None, help="合并后的 Markdown 报告输出路径")
+    p_merge.add_argument("--csv-dir", default=None, help="合并后的 CSV 导出目录")
+    p_merge.add_argument("--strip-merge-state", action="store_true", help="移除内部合并状态字段")
+    p_merge.set_defaults(func=_cmd_merge)
+
+    # report
+    p_rep = sub.add_parser(
+        "report",
+        help="从已有脱敏统计 JSON 重新生成 Markdown 报告与 CSV 表",
+    )
+    p_rep.add_argument("input", help="脱敏统计 JSON 路径")
+    p_rep.add_argument("--markdown", "-m", default=None, help="Markdown 输出路径（不填则打印到终端）")
+    p_rep.add_argument("--csv-dir", default=None, help="CSV 导出目录")
+    p_rep.set_defaults(func=_cmd_report)
+
+    # scan
+    p_scan = sub.add_parser(
+        "scan",
+        help="快速扫描 dsh 会话目录并输出脱敏会话与请求数概览",
+    )
+    p_scan.add_argument("sessions_dir", help="dsh sessions 目录路径")
+    p_scan.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
+    p_scan.add_argument("--include-all-models", action="store_true", help="统计所有模型")
+    p_scan.set_defaults(func=_cmd_scan)
+
+    # check-model
     p_check = sub.add_parser(
         "check-model",
         help="测试一个或多个模型别名是否命中 DeepSeek 过滤规则",
     )
     p_check.add_argument("models", nargs="+", help="待检测的模型名称列表")
     p_check.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
-    p_check.add_argument(
-        "--include-all-models",
-        action="store_true",
-        help="跳过模型过滤，匹配所有非空模型",
-    )
+    p_check.add_argument("--include-all-models", action="store_true", help="匹配所有非空模型")
     p_check.set_defaults(func=_cmd_check_model)
-
-    p_scan = sub.add_parser(
-        "scan",
-        help="扫描 dsh 会话目录并输出脱敏后的会话与请求数统计（含 Subagent 与分叉去重）",
-    )
-    p_scan.add_argument("sessions_dir", help="dsh sessions 目录路径（如 ~/.dsh/sessions）")
-    p_scan.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
-    p_scan.add_argument(
-        "--include-all-models",
-        action="store_true",
-        help="统计所有模型（不限于 DeepSeek）",
-    )
-    p_scan.set_defaults(func=_cmd_scan)
 
     return parser
 
