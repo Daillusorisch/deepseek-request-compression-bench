@@ -67,11 +67,35 @@ export const DEFAULT_NET_CODECS = [
   { encoding: "zstd", level: 6, name: "zstd:6" },
 ];
 
-function median(values) {
+function percentile(values, p) {
   if (!values.length) return 0;
   const s = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(s.length / 2);
-  return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
+  if (s.length === 1) return s[0];
+  const idx = (p / 100) * (s.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return s[lo] + (s[hi] - s[lo]) * (idx - lo);
+}
+
+function median(values) {
+  return percentile(values, 50);
+}
+
+async function runConcurrentBatch(ctx, payload, totalRuns, concurrency) {
+  const workers = Math.max(1, Math.min(concurrency, totalRuns));
+  let nextIdx = 0;
+  const firstChunkSamples = [];
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const cur = nextIdx++;
+        if (cur >= totalRuns) return;
+        const res = await runSingleDshCall(ctx, payload);
+        firstChunkSamples.push(res.firstChunkMs);
+      }
+    })
+  );
+  return firstChunkSamples;
 }
 
 function round(v, digits = 3) {
@@ -272,8 +296,21 @@ export async function runRealE2eBenchmark({
   cpuCodecs = DEFAULT_CPU_CODECS,
   netCodecs = DEFAULT_NET_CODECS,
   networkProfiles = DEFAULT_NETWORK_PROFILES,
+  suiteARounds = null,
+  suiteAConcurrency = null,
+  skipSuiteB = false,
+  mergeSuiteBFrom = null,
   outputPath = null,
 } = {}) {
+  if (!cpuCodecs.some((c) => c.name === "none")) {
+    throw new Error("cpuCodecs 必须包含 `none` 明文基线档位");
+  }
+  if (!skipSuiteB && !netCodecs.some((c) => c.name === "none")) {
+    throw new Error("netCodecs 必须包含 `none` 明文基线档位");
+  }
+
+  const rounds = suiteARounds ?? (quick ? 2 : 5);
+  const concurrency = suiteAConcurrency ?? (quick ? 2 : 4);
   const inputs = loadInputs(inputDir, quick);
   const cert = createEphemeralLocalCert();
   const srv = await spawnMockServer(cert);
@@ -311,7 +348,7 @@ export async function runRealE2eBenchmark({
     await new Promise((r) => setTimeout(r, 50));
 
     // =========================================================================
-    // 套件 A：真实 HTTPS (TLS 1.3) 独立服务端进程 OS 总 CPU（user + sys ms/req）
+    // 套件 A：真实 HTTPS (TLS 1.3) 独立服务端进程 OS 总 CPU（并发稳态 + 多轮交错采样）
     // =========================================================================
     const serverCpuBench = [];
     for (const payload of inputs) {
@@ -322,70 +359,141 @@ export async function runRealE2eBenchmark({
       const probeRec = ctxDirect.requestCompression.getRecords()[0];
       const rawBytes = probeRec.rawBytes;
 
-      // 增大批次并先做 2 次热身 + 清理 GC，显著压低 V8 内存波动噪声
+      // 单轮批次数 + 并发流保持服务端持续活跃（消除单线程慢压缩间隙导致的 Linux CPU P-state 降频）
       const batchRuns = quick
-        ? 3
+        ? 4
         : rawBytes >= 10 * 1024 * 1024
           ? 8
           : rawBytes >= 5 * 1024 * 1024
             ? 12
-            : 20;
+            : 16;
 
-      const codecRows = [];
-      let baselineServerCpuMs = null;
-
+      // 预先对全档位做一次热身，确保 V8 JIT、TLS 会话与 libuv 线程池完全就绪
       for (const codec of cpuCodecs) {
-        ctxDirect.requestCompression.clearRecords();
         ctxDirect.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
+        await runConcurrentBatch(ctxDirect, payload, Math.min(2, concurrency), Math.min(2, concurrency));
+      }
 
-        // 2 次热身，确保 V8 JIT 与 TLS 通道完全稳定
-        await runSingleDshCall(ctxDirect, payload);
-        await runSingleDshCall(ctxDirect, payload);
-        ctxDirect.requestCompression.clearRecords();
+      const samplesByCodec = new Map(
+        cpuCodecs.map((c) => [
+          c.name,
+          {
+            codec: c,
+            wireBytes: rawBytes,
+            tlsProtocol: null,
+            tlsCipher: null,
+            clientCompressMs: [],
+            dshTtftMs: [],
+            totalCpuMs: [],
+            userCpuMs: [],
+            sysCpuMs: [],
+            decompMs: [],
+            utf8Ms: [],
+            jsonParseMs: [],
+            recvDecompMs: [],
+            residualMs: [],
+            deltaVsNoneMs: [],
+          },
+        ])
+      );
 
-        await fetch(`${directUrl}/__reset`, { method: "POST" });
+      // 交错执行多轮（每轮完整扫过全部 codec），抵消长时间热漂移并计算同轮配对差值
+      for (let rd = 0; rd < rounds; rd++) {
+        const roundTotalByCodec = new Map();
+        for (const codec of cpuCodecs) {
+          ctxDirect.requestCompression.clearRecords();
+          ctxDirect.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
 
-        const clientFirstChunkSamples = [];
-        for (let r = 0; r < batchRuns; r++) {
-          const res = await runSingleDshCall(ctxDirect, payload);
-          clientFirstChunkSamples.push(res.firstChunkMs);
+          // 短热身唤醒服务端核心时钟后立刻复位计数并清理前序 GC
+          await runConcurrentBatch(ctxDirect, payload, Math.min(2, concurrency), Math.min(2, concurrency));
+          ctxDirect.requestCompression.clearRecords();
+          await fetch(`${directUrl}/__reset`, { method: "POST" });
+
+          const clientFirstChunkSamples = await runConcurrentBatch(
+            ctxDirect,
+            payload,
+            batchRuns,
+            concurrency
+          );
+
+          const metrics = await (await fetch(`${directUrl}/__metrics`)).json();
+          const recs = ctxDirect.requestCompression.getRecords();
+          const acc = samplesByCodec.get(codec.name);
+          acc.wireBytes = recs[0]?.wireBytes ?? rawBytes;
+          acc.tlsProtocol = metrics.lastRequest?.tlsProtocol ?? acc.tlsProtocol;
+          acc.tlsCipher = metrics.lastRequest?.tlsCipher ?? acc.tlsCipher;
+          acc.clientCompressMs.push(median(recs.map((x) => x.compressMs)));
+          acc.dshTtftMs.push(median(clientFirstChunkSamples));
+          acc.totalCpuMs.push(metrics.cpuMsPerRequest);
+          acc.userCpuMs.push(metrics.cpuUserMsPerRequest);
+          acc.sysCpuMs.push(metrics.cpuSystemMsPerRequest);
+          const decMs = metrics.avgDecompressMs ?? 0;
+          const utfMs = metrics.avgUtf8Ms ?? 0;
+          const jpMs = metrics.avgJsonParseMs ?? 0;
+          acc.decompMs.push(decMs);
+          acc.utf8Ms.push(utfMs);
+          acc.jsonParseMs.push(jpMs);
+          acc.recvDecompMs.push(metrics.avgRecvDecompMs ?? 0);
+          acc.residualMs.push(round(metrics.cpuMsPerRequest - decMs - utfMs - jpMs, 4));
+          roundTotalByCodec.set(codec.name, metrics.cpuMsPerRequest);
         }
 
-        const metrics = await (await fetch(`${directUrl}/__metrics`)).json();
-        const recs = ctxDirect.requestCompression.getRecords();
-        const wireBytes = recs[0]?.wireBytes ?? rawBytes;
-        const compMsMedian = median(recs.map((x) => x.compressMs));
-        const dshTtftMedian = median(clientFirstChunkSamples);
-
-        if (codec.name === "none") {
-          baselineServerCpuMs = metrics.cpuMsPerRequest;
+        const noneRoundCpu = roundTotalByCodec.get("none");
+        for (const codec of cpuCodecs) {
+          const acc = samplesByCodec.get(codec.name);
+          acc.deltaVsNoneMs.push(round(roundTotalByCodec.get(codec.name) - noneRoundCpu, 4));
         }
-        const deltaCpu =
-          baselineServerCpuMs !== null ? round(metrics.cpuMsPerRequest - baselineServerCpuMs, 4) : 0;
+      }
 
-        codecRows.push({
+      const noneAcc = samplesByCodec.get("none");
+      const noneMedianTotal = median(noneAcc.totalCpuMs);
+      const noneMedianResidual = median(noneAcc.residualMs);
+
+      const codecRows = cpuCodecs.map((codec) => {
+        const acc = samplesByCodec.get(codec.name);
+        const totalMed = round(median(acc.totalCpuMs), 4);
+        const totalP25 = round(percentile(acc.totalCpuMs, 25), 4);
+        const totalP75 = round(percentile(acc.totalCpuMs, 75), 4);
+        const deltaPairedMed = round(median(acc.deltaVsNoneMs), 4);
+        const deltaPairedP25 = round(percentile(acc.deltaVsNoneMs, 25), 4);
+        const deltaPairedP75 = round(percentile(acc.deltaVsNoneMs, 75), 4);
+        const residMed = round(median(acc.residualMs), 4);
+
+        return {
           codec: codec.name,
           encoding: codec.encoding,
           level: codec.level,
+          rounds,
+          concurrency,
           batch_runs: batchRuns,
+          total_measured_requests: rounds * batchRuns,
           raw_bytes: rawBytes,
-          wire_bytes: wireBytes,
-          compression_ratio: round(rawBytes / wireBytes, 3),
-          bandwidth_saving_pct: round((1 - wireBytes / rawBytes) * 100, 2),
-          client_compress_ms: round(compMsMedian, 3),
-          client_dsh_loopback_ttft_ms: round(dshTtftMedian, 3),
-          server_os_cpu_total_ms_per_req: metrics.cpuMsPerRequest,
-          server_os_cpu_user_ms_per_req: metrics.cpuUserMsPerRequest,
-          server_os_cpu_sys_ms_per_req: metrics.cpuSystemMsPerRequest,
-          server_delta_cpu_vs_none_ms: deltaCpu,
-          server_avg_decompress_ms: metrics.avgDecompressMs ?? 0,
-          server_avg_utf8_ms: metrics.avgUtf8Ms ?? 0,
-          server_avg_json_parse_ms: metrics.avgJsonParseMs,
-          server_avg_recv_decomp_ms: metrics.avgRecvDecompMs,
-          tls_protocol: metrics.lastRequest?.tlsProtocol ?? null,
-          tls_cipher: metrics.lastRequest?.tlsCipher ?? null,
-        });
-      }
+          wire_bytes: acc.wireBytes,
+          compression_ratio: round(rawBytes / acc.wireBytes, 3),
+          bandwidth_saving_pct: round((1 - acc.wireBytes / rawBytes) * 100, 2),
+          client_compress_ms: round(median(acc.clientCompressMs), 3),
+          client_dsh_loopback_ttft_ms: round(median(acc.dshTtftMs), 3),
+          server_os_cpu_total_ms_per_req: totalMed,
+          server_os_cpu_p25_ms: totalP25,
+          server_os_cpu_p75_ms: totalP75,
+          server_os_cpu_iqr_ms: round(totalP75 - totalP25, 4),
+          server_os_cpu_min_ms: round(Math.min(...acc.totalCpuMs), 4),
+          server_os_cpu_max_ms: round(Math.max(...acc.totalCpuMs), 4),
+          server_os_cpu_user_ms_per_req: round(median(acc.userCpuMs), 4),
+          server_os_cpu_sys_ms_per_req: round(median(acc.sysCpuMs), 4),
+          server_delta_cpu_vs_none_ms: round(totalMed - noneMedianTotal, 4),
+          server_delta_cpu_paired_median_ms: deltaPairedMed,
+          server_delta_cpu_paired_iqr_ms: round(deltaPairedP75 - deltaPairedP25, 4),
+          server_avg_decompress_ms: round(median(acc.decompMs), 4),
+          server_avg_utf8_ms: round(median(acc.utf8Ms), 4),
+          server_avg_json_parse_ms: round(median(acc.jsonParseMs), 4),
+          server_avg_tls_tcp_residual_ms: residMed,
+          server_tls_tcp_residual_saved_ms: round(noneMedianResidual - residMed, 4),
+          server_avg_recv_decomp_ms: round(median(acc.recvDecompMs), 4),
+          tls_protocol: acc.tlsProtocol,
+          tls_cipher: acc.tlsCipher,
+        };
+      });
 
       serverCpuBench.push({
         scenario: payload.label,
@@ -399,76 +507,83 @@ export async function runRealE2eBenchmark({
     // =========================================================================
     // 套件 B：真实 Layer-4 TCP 限速 + RTT 整形链路下的 dsh 全栈 E2E TTFT 实测
     // =========================================================================
-    const networkE2eBench = [];
-    const activeProfiles = quick ? networkProfiles.slice(0, 2) : networkProfiles;
+    let networkE2eBench = [];
+    if (skipSuiteB) {
+      if (mergeSuiteBFrom) {
+        const prev = JSON.parse(readFileSync(mergeSuiteBFrom, "utf8"));
+        networkE2eBench = prev.network_shaping_e2e_bench ?? [];
+      }
+    } else {
+      const activeProfiles = quick ? networkProfiles.slice(0, 2) : networkProfiles;
 
-    for (const payload of inputs) {
-      const scenarioProfileRows = [];
+      for (const payload of inputs) {
+        const scenarioProfileRows = [];
 
-      for (const prof of activeProfiles) {
-        proxy.updateProfile(prof);
+        for (const prof of activeProfiles) {
+          proxy.updateProfile(prof);
 
-        // 先跑 1 次热身建立代理与 TLS 路径（不计入时间）
-        ctxNet.requestCompression.updateSettings({ encoding: "zstd", level: 3 });
-        await runSingleDshCall(ctxNet, payload);
+          // 先跑 1 次热身建立代理与 TLS 路径（不计入时间）
+          ctxNet.requestCompression.updateSettings({ encoding: "zstd", level: 3 });
+          await runSingleDshCall(ctxNet, payload);
 
-        const codecEntries = {};
-        for (const codec of netCodecs) {
-          ctxNet.requestCompression.clearRecords();
-          ctxNet.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
+          const codecEntries = {};
+          for (const codec of netCodecs) {
+            ctxNet.requestCompression.clearRecords();
+            ctxNet.requestCompression.updateSettings({ encoding: codec.encoding, level: codec.level });
 
-          // 按实际预期线上传输耗时动态选择重复次数（>5s 测 1 次，1.5-5s 测 2 次，<1.5s 测 3 次）
-          const probeRawBytes =
-            serverCpuBench.find((x) => x.scenario === payload.label)?.raw_bytes ?? 1_000_000;
-          const estBytes = codec.name === "none" ? probeRawBytes : probeRawBytes * 0.27;
-          const estWireSec = (estBytes * 8) / (prof.uplinkMbps * 1_000_000);
-          const repeats = quick ? 1 : estWireSec >= 5 ? 1 : estWireSec >= 1.5 ? 2 : 3;
+            // 按实际预期线上传输耗时动态选择重复次数（>5s 测 1 次，1.5-5s 测 2 次，<1.5s 测 3 次）
+            const probeRawBytes =
+              serverCpuBench.find((x) => x.scenario === payload.label)?.raw_bytes ?? 1_000_000;
+            const estBytes = codec.name === "none" ? probeRawBytes : probeRawBytes * 0.27;
+            const estWireSec = (estBytes * 8) / (prof.uplinkMbps * 1_000_000);
+            const repeats = quick ? 1 : estWireSec >= 5 ? 1 : estWireSec >= 1.5 ? 2 : 3;
 
-          const ttftSamples = [];
-          const upCipherSamples = [];
+            const ttftSamples = [];
+            const upCipherSamples = [];
 
-          for (let r = 0; r < repeats; r++) {
-            proxy.resetStats();
-            const callRes = await runSingleDshCall(ctxNet, payload);
-            const pStats = proxy.getStats();
-            ttftSamples.push(callRes.firstChunkMs);
-            upCipherSamples.push(pStats.totalUpCipherBytes);
+            for (let r = 0; r < repeats; r++) {
+              proxy.resetStats();
+              const callRes = await runSingleDshCall(ctxNet, payload);
+              const pStats = proxy.getStats();
+              ttftSamples.push(callRes.firstChunkMs);
+              upCipherSamples.push(pStats.totalUpCipherBytes);
+            }
+
+            const recs = ctxNet.requestCompression.getRecords();
+            codecEntries[codec.name] = {
+              repeats,
+              raw_bytes: recs[0]?.rawBytes ?? probeRawBytes,
+              http_wire_bytes: recs[0]?.wireBytes ?? probeRawBytes,
+              tls_l4_cipher_bytes: Math.round(median(upCipherSamples)),
+              client_compress_ms: round(median(recs.map((x) => x.compressMs)), 3),
+              measured_dsh_net_ttft_ms: round(median(ttftSamples), 2),
+            };
           }
 
-          const recs = ctxNet.requestCompression.getRecords();
-          codecEntries[codec.name] = {
-            repeats,
-            raw_bytes: recs[0]?.rawBytes ?? probeRawBytes,
-            http_wire_bytes: recs[0]?.wireBytes ?? probeRawBytes,
-            tls_l4_cipher_bytes: Math.round(median(upCipherSamples)),
-            client_compress_ms: round(median(recs.map((x) => x.compressMs)), 3),
-            measured_dsh_net_ttft_ms: round(median(ttftSamples), 2),
-          };
+          const rawNetMs = codecEntries["none"].measured_dsh_net_ttft_ms;
+          for (const [cname, entry] of Object.entries(codecEntries)) {
+            entry.net_saved_ms = round(rawNetMs - entry.measured_dsh_net_ttft_ms, 2);
+            entry.net_saved_pct =
+              rawNetMs > 0 ? round(((rawNetMs - entry.measured_dsh_net_ttft_ms) / rawNetMs) * 100, 2) : 0;
+            entry.true_e2e_ttft = buildTrueTtftTable(rawNetMs, entry.measured_dsh_net_ttft_ms);
+          }
+
+          scenarioProfileRows.push({
+            profile_id: prof.id,
+            profile_label: prof.label,
+            uplink_mbps: prof.uplinkMbps,
+            downlink_mbps: prof.downlinkMbps,
+            rtt_ms: prof.rttMs,
+            codecs: codecEntries,
+          });
         }
 
-        const rawNetMs = codecEntries["none"].measured_dsh_net_ttft_ms;
-        for (const [cname, entry] of Object.entries(codecEntries)) {
-          entry.net_saved_ms = round(rawNetMs - entry.measured_dsh_net_ttft_ms, 2);
-          entry.net_saved_pct =
-            rawNetMs > 0 ? round(((rawNetMs - entry.measured_dsh_net_ttft_ms) / rawNetMs) * 100, 2) : 0;
-          entry.true_e2e_ttft = buildTrueTtftTable(rawNetMs, entry.measured_dsh_net_ttft_ms);
-        }
-
-        scenarioProfileRows.push({
-          profile_id: prof.id,
-          profile_label: prof.label,
-          uplink_mbps: prof.uplinkMbps,
-          downlink_mbps: prof.downlinkMbps,
-          rtt_ms: prof.rttMs,
-          codecs: codecEntries,
+        networkE2eBench.push({
+          scenario: payload.label,
+          target_tokens: payload.target_tokens,
+          profiles: scenarioProfileRows,
         });
       }
-
-      networkE2eBench.push({
-        scenario: payload.label,
-        target_tokens: payload.target_tokens,
-        profiles: scenarioProfileRows,
-      });
     }
 
     const report = {
@@ -527,21 +642,40 @@ if (process.argv[1] && process.argv[1].endsWith("bench-cli.mjs")) {
   let hostLabel = "local";
   let outputPath = null;
   let quick = false;
+  let suiteARounds = null;
+  let suiteAConcurrency = null;
+  let skipSuiteB = false;
+  let mergeSuiteBFrom = null;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--input-dir") inputDir = args[++i];
     else if (args[i] === "--host-label") hostLabel = args[++i];
     else if (args[i] === "--output" || args[i] === "-o") outputPath = args[++i];
     else if (args[i] === "--quick") quick = true;
-    else if (args[i] === "--help" || args[i] === "-h") {
+    else if (args[i] === "--suite-a-rounds") suiteARounds = Number(args[++i]);
+    else if (args[i] === "--suite-a-concurrency") suiteAConcurrency = Number(args[++i]);
+    else if (args[i] === "--skip-suite-b") skipSuiteB = true;
+    else if (args[i] === "--merge-suite-b") {
+      skipSuiteB = true;
+      mergeSuiteBFrom = args[++i];
+    } else if (args[i] === "--help" || args[i] === "-h") {
       console.log(
-        "Usage: node src/bench-cli.mjs [--input-dir <dir>] [--host-label <label>] [--output <file.json>] [--quick]"
+        "Usage: node src/bench-cli.mjs [--input-dir <dir>] [--host-label <label>] [--output <file.json>] [--quick] [--suite-a-rounds N] [--suite-a-concurrency N] [--skip-suite-b] [--merge-suite-b <prev.json>]"
       );
       process.exit(0);
     }
   }
 
-  const report = await runRealE2eBenchmark({ inputDir, hostLabel, outputPath, quick });
+  const report = await runRealE2eBenchmark({
+    inputDir,
+    hostLabel,
+    outputPath,
+    quick,
+    suiteARounds,
+    suiteAConcurrency,
+    skipSuiteB,
+    mergeSuiteBFrom,
+  });
   if (!outputPath) {
     console.log(JSON.stringify(report, null, 2));
   } else {

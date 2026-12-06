@@ -9,10 +9,20 @@
  * - 插件卸载（fiber dispose）时自动恢复原始 `globalThis.fetch`。
  */
 
-import { constants as zlibConstants, gzipSync, zstdCompressSync } from "node:zlib";
+import { promisify } from "node:util";
+import {
+  constants as zlibConstants,
+  gzip,
+  gzipSync,
+  zstdCompress,
+  zstdCompressSync,
+} from "node:zlib";
 import { performance } from "node:perf_hooks";
 import { Service } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
+
+const gzipAsync = promisify(gzip);
+const zstdCompressAsync = typeof zstdCompress === "function" ? promisify(zstdCompress) : null;
 
 export const name = "dsh-request-compression";
 
@@ -43,6 +53,33 @@ export function compressPayloadBuffer(rawBuf, encoding, level) {
       throw new Error("当前 Node.js 版本不支持原生 node:zlib zstdCompressSync（需要 Node >= 22.15）");
     }
     return zstdCompressSync(rawBuf, {
+      params: {
+        [zlibConstants.ZSTD_c_compressionLevel]: level,
+      },
+    });
+  }
+  throw new Error(`不支持的请求体编码: ${encoding}`);
+}
+
+/**
+ * 使用 Node.js 原生异步 node:zlib（libuv 线程池）压缩请求体，避免阻塞主事件循环。
+ * @param {Buffer} rawBuf
+ * @param {"none"|"gzip"|"zstd"} encoding
+ * @param {number} level
+ * @returns {Promise<Buffer>}
+ */
+export async function compressPayloadBufferAsync(rawBuf, encoding, level) {
+  if (encoding === "none") {
+    return rawBuf;
+  }
+  if (encoding === "gzip") {
+    return await gzipAsync(rawBuf, { level });
+  }
+  if (encoding === "zstd") {
+    if (typeof zstdCompressAsync !== "function") {
+      throw new Error("当前 Node.js 版本不支持原生 node:zlib zstdCompress（需要 Node >= 22.15）");
+    }
+    return await zstdCompressAsync(rawBuf, {
       params: {
         [zlibConstants.ZSTD_c_compressionLevel]: level,
       },
@@ -95,7 +132,7 @@ export class RequestCompressionService extends Service {
         const encoding = rawBytes >= this._settings.minBytes ? this._settings.encoding : "none";
 
         const tCompStart = performance.now();
-        const wireBuf = compressPayloadBuffer(rawBuf, encoding, this._settings.level);
+        const wireBuf = await compressPayloadBufferAsync(rawBuf, encoding, this._settings.level);
         const compressMs = performance.now() - tCompStart;
 
         const headers = new Headers(init.headers ?? {});
