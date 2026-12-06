@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
@@ -220,6 +221,11 @@ def _cmd_extreme(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_dsh_inputs(args: argparse.Namespace) -> int:
+    print(
+        "[WARNING] export-dsh-inputs 会将去重后的未脱敏消息文本写入目标目录，"
+        "仅供本地 /tmp 临时执行 dsh-e2e-bench 使用，严禁提交到版本库，测完请立即删除。",
+        file=sys.stderr,
+    )
     sessions_dir = Path(args.sessions_dir).expanduser()
     discovered = discover_session_files(sessions_dir)
     specs = [(str(d.path), d.version_hint, d.is_compressed, d.file_size_bytes) for d in discovered]

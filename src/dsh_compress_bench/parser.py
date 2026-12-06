@@ -90,6 +90,7 @@ class ReconstructedStep:
     messages: list[dict[str, Any]]
     usage: StepUsage
     is_compacted_history: bool = False
+    observed_ttft_ms: float | None = None
 
 
 @dataclass
@@ -102,6 +103,7 @@ class SessionScanSummary:
     is_seeded: bool = False
     inherited_cutoff_seq: int = -1
     missing_seed_cutoff: bool = False
+    bad_jsonl_lines: int = 0
     total_events: int = 0
     total_assistant_steps: int = 0
     skipped_inherited_steps: int = 0
@@ -162,8 +164,12 @@ def discover_session_files(sessions_dir: str | Path) -> list[DiscoveredSession]:
     return sorted(best_by_dir.values(), key=lambda item: str(item.path))
 
 
-def _iter_jsonl_events(path: Path, is_compressed: bool) -> Iterator[dict[str, Any]]:
-    """逐行流式读取 JSONL（支持纯文本或 zstd 压缩）。"""
+def _iter_jsonl_events(
+    path: Path,
+    is_compressed: bool,
+    bad_lines_out: list[int] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """逐行流式读取 JSONL（支持纯文本或 zstd 压缩），并统计无法解析的坏行数量。"""
     if is_compressed:
         with open_zstd_read(path) as fh:
             for raw_line in fh:
@@ -173,6 +179,8 @@ def _iter_jsonl_events(path: Path, is_compressed: bool) -> Iterator[dict[str, An
                 try:
                     yield json.loads(line)
                 except json.JSONDecodeError:
+                    if bad_lines_out is not None:
+                        bad_lines_out[0] += 1
                     continue
     else:
         with path.open("rb") as fh:
@@ -183,6 +191,8 @@ def _iter_jsonl_events(path: Path, is_compressed: bool) -> Iterator[dict[str, An
                 try:
                     yield json.loads(line)
                 except json.JSONDecodeError:
+                    if bad_lines_out is not None:
+                        bad_lines_out[0] += 1
                     continue
 
 
@@ -348,6 +358,31 @@ def _find_inherited_cutoff(events: list[dict[str, Any]], is_seeded: bool) -> int
     return cutoff
 
 
+def _extract_observed_ttft_ms(
+    event: dict[str, Any],
+    last_request_context_time: int | float | None,
+) -> float | None:
+    """从 request/context 到 assistant/message 首个 stream chunk 的时间戳差提取实测端到端 TTFT（ms）。"""
+    if last_request_context_time is None:
+        return None
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return None
+    stream = data.get("stream")
+    if not isinstance(stream, list) or not stream:
+        return None
+    first = stream[0]
+    if not isinstance(first, dict):
+        return None
+    t_first = first.get("time")
+    if not isinstance(t_first, (int, float)):
+        return None
+    dt = float(t_first) - float(last_request_context_time)
+    if 0.0 < dt < 120_000.0:
+        return dt
+    return None
+
+
 def parse_session_steps(
     session: DiscoveredSession,
     model_filter: ModelFilter,
@@ -355,9 +390,11 @@ def parse_session_steps(
     summary_out: SessionScanSummary | None = None,
 ) -> Iterator[ReconstructedStep]:
     """解析单个会话日志，按时间顺序产出所有命中模型的真实 API 请求快照。"""
-    events = list(_iter_jsonl_events(session.path, session.is_compressed))
+    bad_counter = [0]
+    events = list(_iter_jsonl_events(session.path, session.is_compressed, bad_lines_out=bad_counter))
     summary = summary_out if summary_out is not None else SessionScanSummary()
     summary.file_size_bytes = session.file_size_bytes
+    summary.bad_jsonl_lines = bad_counter[0]
     if not events:
         return
 
@@ -388,12 +425,19 @@ def parse_session_steps(
     selected_provider = ""
     selected_model = ""
     has_compacted = False
+    last_request_context_time: int | float | None = None
 
     for ev in events[1:]:
         etype = ev.get("type")
         seq = ev.get("seq")
         seq_int = seq if isinstance(seq, int) else -1
         data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+
+        if etype == "request/context":
+            t_val = ev.get("time")
+            if isinstance(t_val, (int, float)):
+                last_request_context_time = t_val
+            continue
 
         if etype == "model/selection":
             selected_provider = str(data.get("provider") or selected_provider)
@@ -441,6 +485,7 @@ def parse_session_steps(
                     active_messages = [
                         messages_by_seq[s] for s in surface_seqs if s in messages_by_seq
                     ]
+                    obs_ttft = _extract_observed_ttft_ms(ev, last_request_context_time)
                     yield ReconstructedStep(
                         session_index=session_index,
                         schema_version=schema_version,
@@ -456,7 +501,9 @@ def parse_session_steps(
                         messages=active_messages,
                         usage=_extract_usage(ev),
                         is_compacted_history=has_compacted,
+                        observed_ttft_ms=obs_ttft,
                     )
+            last_request_context_time = None
             # 再将本条 assistant/message 折叠进 surface，供下一步请求携带
             _apply_surface_op(surface_seqs, messages_by_seq, ev)
             continue

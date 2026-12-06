@@ -7,12 +7,12 @@ from pathlib import Path
 from typing import Any
 
 
-def _fmt_gb(num_bytes: float) -> str:
-    return f"{num_bytes / (1024 ** 3):.2f} GB"
+def _fmt_gib(num_bytes: float) -> str:
+    return f"{num_bytes / (1024 ** 3):.2f} GiB"
 
 
-def _fmt_mb(num_bytes: float) -> str:
-    return f"{num_bytes / (1024 ** 2):.2f} MB"
+def _fmt_mib(num_bytes: float) -> str:
+    return f"{num_bytes / (1024 ** 2):.2f} MiB"
 
 
 def render_markdown_report(report: dict[str, Any]) -> str:
@@ -46,7 +46,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append(
             f"- **Prompt Cache 与无状态上行剪刀差**：累计 Prompt Tokens **{tot['prompt_tokens']:,}**，"
             f"服务端 Prompt Cache 命中率 **{tot['cache_hit_ratio'] * 100:.2f}%**，"
-            f"但客户端仍累计上传明文 JSON **{_fmt_gb(tot['raw_bytes'])}**（{_fmt_mb(tot['raw_bytes'])}）"
+            f"但客户端仍累计上传明文 JSON **{_fmt_gib(tot['raw_bytes'])}**（{_fmt_mib(tot['raw_bytes'])}）"
         )
     lines.append("")
 
@@ -55,11 +55,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.append("")
     lines.append("| 压缩方案 | 累计压缩后体积 | 累计节省流量 | 压缩比 | 带宽降幅 |")
     lines.append("|---|---:|---:|---:|---:|")
-    lines.append(f"| **不压缩 (明文 JSON)** | **{_fmt_gb(tot['raw_bytes'])}** ({_fmt_mb(tot['raw_bytes'])}) | 0.00 GB | 1.00× | 0.00% |")
+    lines.append(f"| **不压缩 (明文 JSON)** | **{_fmt_gib(tot['raw_bytes'])}** ({_fmt_mib(tot['raw_bytes'])}) | 0.00 GiB | 1.00× | 0.00% |")
     for cname, cdata in tot["codecs"].items():
         lines.append(
-            f"| `{cname}` | {_fmt_gb(cdata['compressed_bytes'])} ({_fmt_mb(cdata['compressed_bytes'])}) "
-            f"| **{_fmt_gb(cdata['saved_bytes'])}** | {cdata['compression_ratio']:.2f}× | **{cdata['bandwidth_saving_pct']:.2f}%** |"
+            f"| `{cname}` | {_fmt_gib(cdata['compressed_bytes'])} ({_fmt_mib(cdata['compressed_bytes'])}) "
+            f"| **{_fmt_gib(cdata['saved_bytes'])}** | {cdata['compression_ratio']:.2f}× | **{cdata['bandwidth_saving_pct']:.2f}%** |"
         )
     lines.append("")
 
@@ -67,10 +67,10 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines.append("## 2. 典型请求体积与会话累计上行分布")
     lines.append("")
     lines.append(
-        f"- **单次 API 请求体积**：P50 = **{req_q['raw_payload_kb']['p50_kb']:,} KB**，"
-        f"P90 = **{req_q['raw_payload_kb']['p90_kb']:,} KB**，"
-        f"P99 = **{req_q['raw_payload_kb']['p99_kb']:,} KB**，"
-        f"Max = **{req_q['raw_payload_kb']['max_kb']:,} KB**"
+        f"- **单次 API 请求体积**：P50 = **{req_q['raw_payload_kb']['p50_kb']:,} KiB**，"
+        f"P90 = **{req_q['raw_payload_kb']['p90_kb']:,} KiB**，"
+        f"P99 = **{req_q['raw_payload_kb']['p99_kb']:,} KiB**，"
+        f"Max = **{req_q['raw_payload_kb']['max_kb']:,} KiB**"
     )
     lines.append(
         f"- **单次 Prompt 上下文**：P50 = **{req_q['prompt_tokens_k']['p50_k_tokens']:,}K**，"
@@ -79,9 +79,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"Max = **{req_q['prompt_tokens_k']['max_k_tokens']:,}K** tokens"
     )
     lines.append(
-        f"- **单会话累计明文上传**：P50 = **{sess_q['cumulative_raw_mb']['p50']:.2f} MB**，"
-        f"P90 = **{sess_q['cumulative_raw_mb']['p90']:.2f} MB**，"
-        f"Max = **{sess_q['cumulative_raw_mb']['max']:.2f} MB**"
+        f"- **单会话累计明文上传**：P50 = **{sess_q['cumulative_raw_mb']['p50']:.2f} MiB**，"
+        f"P90 = **{sess_q['cumulative_raw_mb']['p90']:.2f} MiB**，"
+        f"Max = **{sess_q['cumulative_raw_mb']['max']:.2f} MiB**"
     )
     lines.append("")
 
@@ -94,12 +94,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         g6 = d["codecs"].get("gzip:6", {}).get("bandwidth_saving_pct", 0.0)
         z3 = d["codecs"].get("zstd:3", {}).get("bandwidth_saving_pct", 0.0)
         ch = f"{d['cache_hit_ratio'] * 100:.2f}%" if d.get("cache_hit_ratio") is not None else "-"
-        lines.append(f"| {label} | {d['requests']:,} | {_fmt_gb(d['raw_bytes'])} | {g6:.2f}% | {z3:.2f}% | {ch} |")
+        lines.append(f"| {label} | {d['requests']:,} | {_fmt_gib(d['raw_bytes'])} | {g6:.2f}% | {z3:.2f}% | {ch} |")
     for fam, d in report["by_model_family"].items():
         g6 = d["codecs"].get("gzip:6", {}).get("bandwidth_saving_pct", 0.0)
         z3 = d["codecs"].get("zstd:3", {}).get("bandwidth_saving_pct", 0.0)
         ch = f"{d['cache_hit_ratio'] * 100:.2f}%" if d.get("cache_hit_ratio") is not None else "-"
-        lines.append(f"| 模型族 `{fam}` | {d['requests']:,} | {_fmt_gb(d['raw_bytes'])} | {g6:.2f}% | {z3:.2f}% | {ch} |")
+        lines.append(f"| 模型族 `{fam}` | {d['requests']:,} | {_fmt_gib(d['raw_bytes'])} | {g6:.2f}% | {z3:.2f}% | {ch} |")
     lines.append("")
 
     # 4. 上下文分桶统计
@@ -112,8 +112,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             continue
         c = b["codecs"]
         lines.append(
-            f"| {b['bucket']} | {b['requests']:,} | {b['mean_raw_bytes'] / 1024:.1f} KB "
-            f"| {_fmt_gb(b['raw_bytes'])} "
+            f"| {b['bucket']} | {b['requests']:,} | {b['mean_raw_bytes'] / 1024:.1f} KiB "
+            f"| {_fmt_gib(b['raw_bytes'])} "
             f"| {c.get('gzip:1', {}).get('bandwidth_saving_pct', 0):.2f}% "
             f"| {c.get('gzip:6', {}).get('bandwidth_saving_pct', 0):.2f}% "
             f"| {c.get('zstd:1', {}).get('bandwidth_saving_pct', 0):.2f}% "
@@ -147,23 +147,23 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         top_anc = anchors[-1]
         bench = top_anc["benchmark"]
         lines.append(
-            f"## 6. 真实大上下文锚点（`{top_anc['bucket']}`，{_fmt_mb(bench['raw_bytes'])} / ~{bench['estimated_tokens']:,} tokens）"
+            f"## 6. 真实大上下文锚点（`{top_anc['bucket']}`，{_fmt_mib(bench['raw_bytes'])} / ~{bench['estimated_tokens']:,} tokens）"
             "全等级密集扫描与服务端 CPU 对比"
         )
         lines.append("")
         lines.append(
-            f"- 同载荷服务端必经基线：**UTF-8 解码 = {bench['utf8_decode_ms']:.2f} ms ({bench['utf8_decode_mb_s']:.0f} MB/s)**，"
-            f"**JSON 解析 (`json.loads`) = {bench['json_parse_ms']:.2f} ms ({bench['json_parse_mb_s']:.0f} MB/s)**。"
+            f"- 同载荷服务端必经基线：**UTF-8 解码 = {bench['utf8_decode_ms']:.2f} ms ({bench['utf8_decode_mb_s']:.0f} MiB/s)**，"
+            f"**JSON 解析 (`json.loads`) = {bench['json_parse_ms']:.2f} ms ({bench['json_parse_mb_s']:.0f} MiB/s)**。"
         )
         lines.append("")
-        lines.append("| 算法 | 等级 | 压缩后体积 | 压缩比 | 带宽降幅 | 客户端压缩耗时 | 客户端压缩吞吐 | 服务端解压耗时 | 服务端解压吞吐 | 解压/JSON解析耗时比 |")
+        lines.append("| 算法 | 等级 | 压缩后体积 | 压缩比 | 带宽降幅 | 客户端压缩耗时 | 客户端压缩吞吐 | 服务端解压耗时 | 服务端解压吞吐 | 解压/Python json.loads 比 |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for lv in bench["levels"]:
             lines.append(
-                f"| `{lv['algo']}` | {lv['level']} | {lv['compressed_bytes'] / 1024:.1f} KB "
+                f"| `{lv['algo']}` | {lv['level']} | {lv['compressed_bytes'] / 1024:.1f} KiB "
                 f"| {lv['compression_ratio']:.2f}× | {lv['bandwidth_saving_pct']:.2f}% "
-                f"| {lv['compress_ms']:.2f} ms | {lv['compress_mb_s']:.1f} MB/s "
-                f"| {lv['decompress_ms']:.2f} ms | {lv['decompress_mb_s']:.0f} MB/s "
+                f"| {lv['compress_ms']:.2f} ms | {lv['compress_mb_s']:.1f} MiB/s "
+                f"| {lv['decompress_ms']:.2f} ms | {lv['decompress_mb_s']:.0f} MiB/s "
                 f"| {lv['decompress_to_json_parse_ratio'] * 100:.1f}% |"
             )
         lines.append("")
@@ -173,7 +173,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if ext:
         lines.append("## 7. 极限与未来上下文基准（700K / 1M / 2M / 5M tokens，跨会话去重语料）")
         lines.append("")
-        lines.append("| 场景 | 原始 JSON 体积 | 去重率 | `gzip:6` 后体积 (降幅) | `zstd:3` 后体积 (降幅) | `zstd:3` 客户端压缩 | `zstd:3` 服务端解压 | JSON 解析耗时 | 64KB 独立分块保守下界 (`zstd:3`) |")
+        lines.append("| 场景 | 原始 JSON 体积 | 去重率 | `gzip:6` 后体积 (降幅) | `zstd:3` 后体积 (降幅) | `zstd:3` 客户端压缩 | `zstd:3` 服务端解压 | JSON 解析耗时 | 64 KiB 独立分块保守下界 (`zstd:3`) |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for item in ext:
             meta = item["meta"]
@@ -183,9 +183,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             z3 = kc.get("zstd:3", {})
             lb = meta["chunk_64k_independent_lower_bound"]
             lines.append(
-                f"| **{item['scenario']}** | {meta['actual_raw_mb']:.2f} MB | {meta['unique_exchange_ratio'] * 100:.1f}% "
-                f"| {g6.get('compressed_bytes', 0) / (1024 ** 2):.2f} MB ({g6.get('bandwidth_saving_pct', 0):.1f}%) "
-                f"| **{z3.get('compressed_bytes', 0) / (1024 ** 2):.2f} MB ({z3.get('bandwidth_saving_pct', 0):.1f}%)** "
+                f"| **{item['scenario']}** | {meta['actual_raw_mb']:.2f} MiB | {meta['unique_exchange_ratio'] * 100:.1f}% "
+                f"| {g6.get('compressed_bytes', 0) / (1024 ** 2):.2f} MiB ({g6.get('bandwidth_saving_pct', 0):.1f}%) "
+                f"| **{z3.get('compressed_bytes', 0) / (1024 ** 2):.2f} MiB ({z3.get('bandwidth_saving_pct', 0):.1f}%)** "
                 f"| {z3.get('compress_ms', 0):.1f} ms | **{z3.get('decompress_ms', 0):.2f} ms** "
                 f"| {b['json_parse_ms']:.1f} ms | {lb['zstd_3_saving_pct']:.1f}% |"
             )
@@ -256,6 +256,7 @@ def export_csv_tables(report: dict[str, Any], csv_dir: str | Path) -> list[Path]
             [
                 "dataset",
                 "label",
+                "measured_on",
                 "raw_bytes",
                 "estimated_tokens",
                 "utf8_decode_ms",
@@ -274,11 +275,13 @@ def export_csv_tables(report: dict[str, Any], csv_dir: str | Path) -> list[Path]
         )
         for anc in report.get("dense_real_anchors", []):
             b = anc["benchmark"]
+            host = anc.get("measured_on", "")
             for lv in b["levels"]:
                 w.writerow(
                     [
                         "real_anchor",
                         b["label"],
+                        host,
                         b["raw_bytes"],
                         b["estimated_tokens"],
                         b["utf8_decode_ms"],
@@ -297,11 +300,13 @@ def export_csv_tables(report: dict[str, Any], csv_dir: str | Path) -> list[Path]
                 )
         for ext in report.get("extreme_suite", []):
             b = ext["benchmark"]
+            host = ext.get("measured_on", "")
             for lv in b["levels"]:
                 w.writerow(
                     [
                         "extreme_context",
                         b["label"],
+                        host,
                         b["raw_bytes"],
                         b["estimated_tokens"],
                         b["utf8_decode_ms"],

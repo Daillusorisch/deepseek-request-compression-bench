@@ -137,14 +137,29 @@ def _map_assistant_blocks(message: dict[str, Any], target_model: str) -> list[di
     return out
 
 
+def _model_uses_in_history_system(model: str) -> bool:
+    """对齐官方 @deepseek-ai/dsh-llm-deepseek DEFAULT_MODELS 目录判定 systemPromptUpdate。
+
+    官方目录中 `deepseek-flash`（及 V4/V4.1 Flash 系列）启用 `systemPromptUpdate: "in-history"`，
+    而 `deepseek-v4-pro` 未启用该选项（历史中的 system 消息走顶层 `system` 覆盖）。
+    """
+    norm = (model or "").strip().lower()
+    if "v4-pro" in norm:
+        return False
+    return True
+
+
 def build_dsh_request_body_from_parts(
     header: dict[str, Any],
     history_messages: list[dict[str, Any]],
     model: str,
+    *,
+    in_history_system: bool | None = None,
 ) -> tuple[dict[str, Any], int]:
     """根据 header 与当前 surface 历史消息，构造 DeepSeek Harness Messages API 请求体。"""
     cfg = header.get("config") if isinstance(header.get("config"), dict) else {}
-    in_history_system = True  # DeepSeek V4/V4.1 官方目录启用 systemPromptUpdate="in-history"
+    if in_history_system is None:
+        in_history_system = _model_uses_in_history_system(model)
 
     wire_messages: list[dict[str, Any]] = []
     history_system: str | None = None

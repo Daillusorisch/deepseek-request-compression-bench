@@ -274,4 +274,56 @@ def test_assert_no_internal_keys_and_merge_and_report(tmp_path: Path) -> None:
     csv_dir = tmp_path / "csv_out"
     export_csv_tables(merged, csv_dir)
     assert (csv_dir / "context_buckets.csv").is_file()
-    assert (csv_dir / "dense_levels.csv").is_file()
+    dense_csv = csv_dir / "dense_levels.csv"
+    assert dense_csv.is_file()
+    assert "measured_on" in dense_csv.read_text(encoding="utf-8").splitlines()[0]
+    assert len(merged["source_summaries"]) == 2
+    assert "git_commit" in merged
+    assert "observed_online_ttft_ms" in merged
+
+
+def test_v4_pro_uses_top_level_system_override_not_in_history() -> None:
+    """对齐官方 dsh-llm-deepseek DEFAULT_MODELS：deepseek-v4-pro 不走 in-history system update。"""
+    history = [
+        {"role": "system", "content": [{"type": "text", "text": "sys-v1"}]},
+        {"role": "user", "content": [{"type": "text", "text": "u1"}]},
+        {"role": "system", "content": [{"type": "text", "text": "sys-v2"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "a1"}]},
+    ]
+    body_flash, _ = build_dsh_request_body_from_parts({}, history, "deepseek-flash")
+    assert body_flash["system"] == "sys-v1"
+    assert [m["role"] for m in body_flash["messages"]] == ["user", "system", "assistant"]
+
+    body_pro, _ = build_dsh_request_body_from_parts({}, history, "deepseek-v4-pro")
+    assert body_pro["system"] == "sys-v2"
+    assert [m["role"] for m in body_pro["messages"]] == ["user", "assistant"]
+
+
+def test_parser_counts_bad_jsonl_lines_and_extracts_observed_ttft(tmp_path: Path) -> None:
+    """坏 JSON 行应计入 bad_jsonl_lines，且 request/context 到首 chunk 时间差应记为 observed_ttft_ms。"""
+    sess_file = tmp_path / "session.v4.jsonl"
+    lines = [
+        json.dumps({"type": "session/header", "version": 4, "delegationDepth": 0, "isSeeded": False}),
+        "{this is corrupted json line",
+        json.dumps({"type": "request/header", "seq": 1, "data": {"header": {"config": {"provider": "deepseek-official", "model": "deepseek-flash"}}}}),
+        json.dumps({"type": "user/message", "seq": 2, "surfaceOp": "append", "data": {"message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}}}),
+        json.dumps({"type": "request/context", "seq": 3, "time": 1000000}),
+        json.dumps({
+            "type": "assistant/message",
+            "seq": 4,
+            "surfaceOp": "append",
+            "time": 1001800,
+            "data": {
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                "usage": {"inputTokens": 100},
+                "stream": [{"type": "chunk", "time": 1001250, "chunk": {"type": "block-start"}}],
+            },
+        }),
+    ]
+    sess_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ds = DiscoveredSession(path=sess_file, version_hint=4, is_compressed=False, file_size_bytes=sess_file.stat().st_size)
+    summary = SessionScanSummary()
+    steps = list(parse_session_steps(ds, ModelFilter.load(), summary_out=summary))
+    assert summary.bad_jsonl_lines == 1
+    assert len(steps) == 1
+    assert steps[0].observed_ttft_ms == 1250.0

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import platform
 import statistics
+import subprocess
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -166,6 +167,8 @@ def _analyze_single_session_worker(
 
     raw_kb_hist: Counter[int] = Counter()
     prompt_1k_hist: Counter[int] = Counter()
+    ttft_10ms_all_hist: Counter[int] = Counter()
+    ttft_10ms_official_hist: Counter[int] = Counter()
     bpt_samples: list[float] = []
 
     sess_raw_total = 0
@@ -253,6 +256,11 @@ def _analyze_single_session_worker(
 
         raw_kb_hist[max(1, (raw_len + 512) // 1024)] += 1
         prompt_1k_hist[max(1, (effective_pt + 500) // 1000)] += 1
+        if step.observed_ttft_ms is not None and step.observed_ttft_ms > 0:
+            ttft_bucket = max(1, int(round(step.observed_ttft_ms / 10.0)))
+            ttft_10ms_all_hist[ttft_bucket] += 1
+            if "deepseek-official" in (step.provider or "").lower():
+                ttft_10ms_official_hist[ttft_bucket] += 1
 
         sess_raw_total += raw_len
         for k, v in sizes.items():
@@ -329,6 +337,8 @@ def _analyze_single_session_worker(
             "schema_version": summary.schema_version,
             "is_subagent": summary.is_subagent,
             "is_seeded": summary.is_seeded,
+            "missing_seed_cutoff": summary.missing_seed_cutoff,
+            "bad_jsonl_lines": summary.bad_jsonl_lines,
             "matched_steps": summary.matched_steps,
             "skipped_inherited_steps": summary.skipped_inherited_steps,
             "skipped_unmatched_model_steps": summary.skipped_unmatched_model_steps,
@@ -342,6 +352,8 @@ def _analyze_single_session_worker(
         "breakdown_sum": breakdown_sum,
         "raw_kb_hist": dict(raw_kb_hist),
         "prompt_1k_hist": dict(prompt_1k_hist),
+        "ttft_10ms_all_hist": dict(ttft_10ms_all_hist),
+        "ttft_10ms_official_hist": dict(ttft_10ms_official_hist),
         "bpt_samples": bpt_samples,
         # 仅主进程内部用来定位抽样压测，绝不写入最终导出 JSON
         "_internal_path": path_str,
@@ -450,6 +462,22 @@ def _build_corpus_pool_from_sessions(
     return pool
 
 
+def _resolve_git_commit() -> str:
+    """尝试获取当前仓库短 commit hash（用于结果溯源，失败时返回 unknown）。"""
+    repo_root = Path(__file__).resolve().parents[2]
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        commit = out.decode("utf-8", errors="ignore").strip()
+        return commit or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def _sanitized_hardware_info() -> dict[str, Any]:
     """返回脱敏后的硬件平台信息（不含主机名、用户名或内网信息）。"""
     return {
@@ -540,6 +568,8 @@ def analyze_sessions_directory(
     breakdown_sum: Counter[str] = Counter()
     raw_kb_hist: Counter[int] = Counter()
     prompt_1k_hist: Counter[int] = Counter()
+    ttft_10ms_all_hist: Counter[int] = Counter()
+    ttft_10ms_official_hist: Counter[int] = Counter()
     schema_versions: Counter[str] = Counter()
     all_bpt: list[float] = []
     session_rows: list[dict[str, Any]] = []
@@ -547,6 +577,8 @@ def analyze_sessions_directory(
     matched_sessions = 0
     subagent_sessions = 0
     seeded_sessions = 0
+    missing_seed_cutoff_sessions = 0
+    bad_jsonl_lines = 0
     skipped_inherited = 0
     skipped_unmatched = 0
     compaction_events = 0
@@ -562,6 +594,9 @@ def analyze_sessions_directory(
             subagent_sessions += 1
         if m["is_seeded"]:
             seeded_sessions += 1
+        if m.get("missing_seed_cutoff"):
+            missing_seed_cutoff_sessions += 1
+        bad_jsonl_lines += int(m.get("bad_jsonl_lines") or 0)
         if m["matched_steps"] > 0:
             matched_sessions += 1
             matched_session_specs.append(
@@ -590,6 +625,10 @@ def analyze_sessions_directory(
             raw_kb_hist[int(k)] += int(v)
         for k, v in wr["prompt_1k_hist"].items():
             prompt_1k_hist[int(k)] += int(v)
+        for k, v in wr.get("ttft_10ms_all_hist", {}).items():
+            ttft_10ms_all_hist[int(k)] += int(v)
+        for k, v in wr.get("ttft_10ms_official_hist", {}).items():
+            ttft_10ms_official_hist[int(k)] += int(v)
         all_bpt.extend(wr["bpt_samples"])
 
         for bname, (rlen, ptok, seq) in wr["_anchor_candidates"].items():
@@ -677,14 +716,36 @@ def analyze_sessions_directory(
 
     # 汇总会话级分布（排序后匿名化，去掉一切可识别顺序）
     session_rows.sort(key=lambda r: r["cumulative_raw_bytes"], reverse=True)
+    host_peak_prompt = max((r["peak_prompt_tokens"] for r in session_rows), default=0)
+    host_summary = {
+        "host_label": host_label,
+        "discovered_session_dirs": len(discovered),
+        "matched_sessions": matched_sessions,
+        "subagent_sessions": subagent_sessions,
+        "requests": totals["requests"],
+        "subagent_requests": totals["subagent_requests"],
+        "raw_bytes": totals["raw_bytes"],
+        "prompt_tokens": totals["prompt_tokens"],
+        "cache_read_tokens": totals["cache_read_tokens"],
+        "cache_hit_ratio": (
+            round(totals["cache_read_tokens"] / totals["prompt_tokens"], 4)
+            if totals["prompt_tokens"] > 0
+            else None
+        ),
+        "bytes_per_token_median": median_bpt,
+        "peak_prompt_tokens": host_peak_prompt,
+    }
 
     return _assemble_report_dict(
         host_labels=[host_label],
+        source_summaries=[host_summary],
         hardware_profiles={host_label: _sanitized_hardware_info()},
         discovered_session_dirs=len(discovered),
         matched_sessions=matched_sessions,
         subagent_sessions=subagent_sessions,
         seeded_sessions=seeded_sessions,
+        missing_seed_cutoff_sessions=missing_seed_cutoff_sessions,
+        bad_jsonl_lines=bad_jsonl_lines,
         schema_versions=dict(schema_versions),
         skipped_inherited=skipped_inherited,
         skipped_unmatched=skipped_unmatched,
@@ -696,6 +757,8 @@ def analyze_sessions_directory(
         breakdown_sum=dict(breakdown_sum),
         raw_kb_hist={str(k): v for k, v in sorted(raw_kb_hist.items())},
         prompt_1k_hist={str(k): v for k, v in sorted(prompt_1k_hist.items())},
+        ttft_10ms_all_hist={str(k): v for k, v in sorted(ttft_10ms_all_hist.items())},
+        ttft_10ms_official_hist={str(k): v for k, v in sorted(ttft_10ms_official_hist.items())},
         median_bpt=median_bpt,
         bpt_stats=bpt_stats,
         session_rows=session_rows,
@@ -706,14 +769,31 @@ def analyze_sessions_directory(
     )
 
 
+def _ttft_summary_from_10ms_hist(hist_str: dict[str, int]) -> dict[str, Any]:
+    hist_int = {int(k): int(v) for k, v in hist_str.items() if int(v) > 0}
+    total = sum(hist_int.values())
+    if total == 0:
+        return {"count": 0}
+    return {
+        "count": total,
+        "p25_ms": _percentile_from_hist(hist_int, 25) * 10,
+        "p50_ms": _percentile_from_hist(hist_int, 50) * 10,
+        "p90_ms": _percentile_from_hist(hist_int, 90) * 10,
+        "p95_ms": _percentile_from_hist(hist_int, 95) * 10,
+    }
+
+
 def _assemble_report_dict(
     *,
     host_labels: list[str],
+    source_summaries: list[dict[str, Any]],
     hardware_profiles: dict[str, Any],
     discovered_session_dirs: int,
     matched_sessions: int,
     subagent_sessions: int,
     seeded_sessions: int,
+    missing_seed_cutoff_sessions: int,
+    bad_jsonl_lines: int,
     schema_versions: dict[str, int],
     skipped_inherited: int,
     skipped_unmatched: int,
@@ -725,6 +805,8 @@ def _assemble_report_dict(
     breakdown_sum: dict[str, int],
     raw_kb_hist: dict[str, int],
     prompt_1k_hist: dict[str, int],
+    ttft_10ms_all_hist: dict[str, int],
+    ttft_10ms_official_hist: dict[str, int],
     median_bpt: float,
     bpt_stats: dict[str, Any],
     session_rows: list[dict[str, Any]],
@@ -765,10 +847,12 @@ def _assemble_report_dict(
     report = {
         "schema_version": 1,
         "tool_version": __version__,
+        "git_commit": _resolve_git_commit(),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "anonymized": True,
         "wire_format": "deepseek-harness-messages-api (UTF-8 compact JSON)",
         "sources": host_labels,
+        "source_summaries": source_summaries,
         "hardware_profiles": hardware_profiles,
         "population_levels": {
             "gzip": population_gzip_levels,
@@ -779,12 +863,18 @@ def _assemble_report_dict(
             "matched_sessions": matched_sessions,
             "subagent_sessions": subagent_sessions,
             "seeded_sessions": seeded_sessions,
+            "missing_seed_cutoff_sessions": missing_seed_cutoff_sessions,
+            "bad_jsonl_lines": bad_jsonl_lines,
             "schema_versions": schema_versions,
             "skipped_inherited_requests": skipped_inherited,
             "skipped_non_deepseek_requests": skipped_unmatched,
             "compaction_events": compaction_events,
             "bytes_per_token_median": median_bpt,
             "bytes_per_token_quantiles": bpt_stats,
+        },
+        "observed_online_ttft_ms": {
+            "all_providers": _ttft_summary_from_10ms_hist(ttft_10ms_all_hist),
+            "deepseek_official": _ttft_summary_from_10ms_hist(ttft_10ms_official_hist),
         },
         "totals": _finalize_acc_metrics(totals),
         "request_quantiles": {
@@ -819,6 +909,8 @@ def _assemble_report_dict(
             "role_split_raw": role_split,
             "raw_kb_hist": raw_kb_hist,
             "prompt_1k_hist": prompt_1k_hist,
+            "ttft_10ms_all_hist": ttft_10ms_all_hist,
+            "ttft_10ms_official_hist": ttft_10ms_official_hist,
             "session_rows": session_rows,
         },
     }
@@ -849,11 +941,14 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     ckeys = _codec_keys(tuple(pop_gzip), tuple(pop_zstd))
 
     host_labels: list[str] = []
+    source_summaries: list[dict[str, Any]] = []
     hw_profiles: dict[str, Any] = {}
     discovered = 0
     matched = 0
     subagent_s = 0
     seeded_s = 0
+    missing_seed_s = 0
+    bad_lines = 0
     schema_versions: Counter[str] = Counter()
     skipped_inh = 0
     skipped_unm = 0
@@ -869,6 +964,8 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
     breakdown_sum: Counter[str] = Counter()
     raw_kb_hist: Counter[str] = Counter()
     prompt_1k_hist: Counter[str] = Counter()
+    ttft_10ms_all_hist: Counter[str] = Counter()
+    ttft_10ms_official_hist: Counter[str] = Counter()
     session_rows: list[dict[str, Any]] = []
 
     weighted_bpt_num = 0.0
@@ -884,12 +981,16 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         if "_merge_state" not in rep or not isinstance(rep["_merge_state"], dict):
             raise ValueError("待合并报告缺少 `_merge_state`（可能已通过 --strip-merge-state 剥离），无法合并。")
         host_labels.extend(rep.get("sources", []))
+        if rep.get("source_summaries"):
+            source_summaries.extend(rep["source_summaries"])
         hw_profiles.update(rep.get("hardware_profiles", {}))
         ov = rep["overview"]
         discovered += ov["discovered_session_dirs"]
         matched += ov["matched_sessions"]
         subagent_s += ov["subagent_sessions"]
         seeded_s += ov["seeded_sessions"]
+        missing_seed_s += int(ov.get("missing_seed_cutoff_sessions", 0))
+        bad_lines += int(ov.get("bad_jsonl_lines", 0))
         for k, v in ov.get("schema_versions", {}).items():
             schema_versions[str(k)] += int(v)
         skipped_inh += ov["skipped_inherited_requests"]
@@ -914,6 +1015,10 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             raw_kb_hist[str(k)] += int(v)
         for k, v in ms["prompt_1k_hist"].items():
             prompt_1k_hist[str(k)] += int(v)
+        for k, v in ms.get("ttft_10ms_all_hist", {}).items():
+            ttft_10ms_all_hist[str(k)] += int(v)
+        for k, v in ms.get("ttft_10ms_official_hist", {}).items():
+            ttft_10ms_official_hist[str(k)] += int(v)
         session_rows.extend(ms["session_rows"])
 
         reqs = ms["totals_raw"]["requests"]
@@ -945,11 +1050,14 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
 
     return _assemble_report_dict(
         host_labels=host_labels,
+        source_summaries=source_summaries,
         hardware_profiles=hw_profiles,
         discovered_session_dirs=discovered,
         matched_sessions=matched,
         subagent_sessions=subagent_s,
         seeded_sessions=seeded_s,
+        missing_seed_cutoff_sessions=missing_seed_s,
+        bad_jsonl_lines=bad_lines,
         schema_versions=dict(schema_versions),
         skipped_inherited=skipped_inh,
         skipped_unmatched=skipped_unm,
@@ -961,8 +1069,10 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
         breakdown_sum=dict(breakdown_sum),
         raw_kb_hist=dict(raw_kb_hist),
         prompt_1k_hist=dict(prompt_1k_hist),
+        ttft_10ms_all_hist=dict(ttft_10ms_all_hist),
+        ttft_10ms_official_hist=dict(ttft_10ms_official_hist),
         median_bpt=merged_bpt,
-        bpt_stats={"weighted_median_across_hosts": merged_bpt},
+        bpt_stats={"request_weighted_mean_of_host_medians": merged_bpt},
         session_rows=session_rows,
         dense_real_anchors=ordered_anchors,
         extreme_suite=best_extreme_suite,
