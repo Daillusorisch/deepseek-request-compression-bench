@@ -1,0 +1,51 @@
+{
+  "description": "DeepSeek 模型与多提供商别名匹配规则（Step 级过滤，exclude 优先级高于 include）",
+  "include_exact": [
+    "deepseek-flash",
+    "deepseek/deepseek-flash",
+    "deepseek-v4-flash",
+    "opendesign/deepseek-v4-flash",
+    "wkbd/deepseek-v4-flash",
+    "opendesign/deepseek-v4.1-flash",
+    "mistral/deepseek-v4-1-flash-1017",
+    "deepseek-v4-pro",
+    "deepseek/deepseek-v4-pro",
+    "deepseek-chat",
+    "deepseek-reasoner"
+  ],
+  "include_patterns": [
+    "(^|/)deepseek(-v4(\\.1|-1)?-(flash|pro)|-flash|-chat|-reasoner)([-._].*)?$"
+  ],
+  "exclude_exact": [
+    "stealth/ox-alpha"
+  ],
+  "exclude_patterns": [
+    "(^|/)ox-alpha$",
+    "glm",
+    "gpt-",
+    "mistral-medium",
+    "savant"
+  ],
+  "family_rules": [
+    {
+      "family": "deepseek-v4.1-flash",
+      "pattern": "deepseek-v4(\\.1|-1)-flash"
+    },
+    {
+      "family": "deepseek-v4-flash",
+      "pattern": "deepseek-v4-flash"
+    },
+    {
+      "family": "deepseek-v4-pro",
+      "pattern": "deepseek-v4-pro"
+    },
+    {
+      "family": "deepseek-flash",
+      "pattern": "(^|/)deepseek-flash$"
+    },
+    {
+      "family": "deepseek-other",
+      "pattern": "deepseek"
+    }
+  ]
+}

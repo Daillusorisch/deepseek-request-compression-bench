@@ -1,0 +1,25 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+
+# 严格禁止任何原始会话日志或私有中间数据进入仓库
+*.jsonl
+*.jsonl.zstd
+*.zstd
+!tests/fixtures/*.jsonl.zstd
+raw/
+private/
+scratch/
+local_runs/
+*.local.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

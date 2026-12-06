@@ -1,0 +1,29 @@
+[project]
+name = "deepseek-request-compression-bench"
+version = "0.1.0"
+description = "基于 DeepSeek Harness 真实日志的 HTTP 请求体压缩（gzip / zstd）带宽与服务端 CPU 基准工具"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "zstandard>=0.23.0; python_version < '3.14'",
+]
+
+[project.scripts]
+dsh-compress-bench = "dsh_compress_bench.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dsh_compress_bench"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
