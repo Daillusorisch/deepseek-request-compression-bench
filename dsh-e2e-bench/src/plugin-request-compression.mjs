@@ -21,6 +21,7 @@ export const Config = z.object({
   level: z.number().step(1).default(3),
   minBytes: z.number().step(1).min(0).default(1024),
   urlPattern: z.string().default("/messages"),
+  targetOrigin: z.string().default(""),
 });
 
 /**
@@ -64,6 +65,7 @@ export class RequestCompressionService extends Service {
       level: config?.level ?? 3,
       minBytes: config?.minBytes ?? 1024,
       urlPattern: config?.urlPattern ?? "/messages",
+      targetOrigin: config?.targetOrigin ?? "",
     };
     this._records = [];
 
@@ -81,6 +83,7 @@ export class RequestCompressionService extends Service {
         const shouldIntercept =
           method === "POST" &&
           url.includes(this._settings.urlPattern) &&
+          (!this._settings.targetOrigin || url.startsWith(this._settings.targetOrigin)) &&
           typeof init?.body === "string";
 
         if (!shouldIntercept) {

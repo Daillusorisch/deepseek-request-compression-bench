@@ -9,7 +9,8 @@
     "node": ">=22.15.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "bench": "node src/bench-cli.mjs"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "~4.1.0",

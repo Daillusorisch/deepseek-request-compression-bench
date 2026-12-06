@@ -31,6 +31,15 @@ EXTREME_CONTEXT_TARGETS: tuple[tuple[str, int], ...] = (
     ("5M", 5_242_880),
 )
 
+E2E_CONTEXT_TARGETS: tuple[tuple[str, int], ...] = (
+    ("100K", 100_000),
+    ("250K", 250_000),
+    ("700K", 700_000),
+    ("1M", 1_048_576),
+    ("2M", 2_097_152),
+    ("5M", 5_242_880),
+)
+
 
 @dataclass
 class DeduplicatedCorpusPool:
@@ -337,3 +346,176 @@ def run_extreme_suite(
             }
         )
     return results
+
+
+def _sanitize_dsh_messages_for_adapter(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """清洗消息列表使其 100% 满足官方 `@deepseek-ai/dsh-llm-deepseek` 的严格校验规则。
+
+    确保：
+    - 去除跨模型不兼容的 `replayState` 与本地磁盘图片引用；
+    - 每个 assistant `tool-call` 都有紧随其后的配对 `tool` 结果，无悬空/孤立工具调用；
+    - 末尾为 `user` 消息。
+    """
+    cleaned: list[dict[str, Any]] = []
+    idx = 0
+    n = len(messages)
+    while idx < n:
+        msg = messages[idx]
+        role = msg.get("role")
+        if role == "system":
+            texts = [
+                {"type": "text", "text": b["text"]}
+                for b in (msg.get("content") or [])
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+            ]
+            if texts:
+                cleaned.append({"role": "system", "content": texts})
+            idx += 1
+            continue
+
+        if role == "user":
+            texts = [
+                {"type": "text", "text": b["text"]}
+                for b in (msg.get("content") or [])
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+            ]
+            if texts:
+                cleaned.append({"role": "user", "content": texts})
+            idx += 1
+            continue
+
+        if role == "assistant":
+            # 收集紧随其后的所有 tool 消息，核对配对 ID
+            tool_msgs: list[dict[str, Any]] = []
+            j = idx + 1
+            while j < n and messages[j].get("role") == "tool":
+                tool_msgs.append(messages[j])
+                j += 1
+            tool_by_id = {
+                str(tm.get("toolCallId") or ""): tm for tm in tool_msgs if tm.get("toolCallId")
+            }
+
+            new_blocks: list[dict[str, Any]] = []
+            matched_ids: list[str] = []
+            seen_call_ids: set[str] = set()
+            for b in msg.get("content") or []:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get("type")
+                if bt == "text" and isinstance(b.get("text"), str) and b["text"]:
+                    new_blocks.append({"type": "text", "text": b["text"]})
+                elif bt == "reasoning" and isinstance(b.get("text"), str):
+                    new_blocks.append({"type": "reasoning", "text": b["text"]})
+                elif bt == "tool-call":
+                    cid = str(b.get("id") or "")
+                    if cid and cid in tool_by_id and cid not in seen_call_ids:
+                        seen_call_ids.add(cid)
+                        matched_ids.append(cid)
+                        new_blocks.append(
+                            {
+                                "type": "tool-call",
+                                "id": cid,
+                                "name": str(b.get("name") or "tool"),
+                                "arguments": str(b.get("arguments") or "{}"),
+                            }
+                        )
+            if new_blocks:
+                cleaned.append(
+                    {
+                        "role": "assistant",
+                        "source": {"kind": "model", "model": "deepseek-flash"},
+                        "content": new_blocks,
+                    }
+                )
+                for cid in matched_ids:
+                    tm = tool_by_id[cid]
+                    ttexts = [
+                        {"type": "text", "text": b["text"]}
+                        for b in (tm.get("content") or [])
+                        if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+                    ]
+                    cleaned.append(
+                        {
+                            "role": "tool",
+                            "toolCallId": cid,
+                            "content": ttexts if ttexts else [{"type": "text", "text": "(empty)"}],
+                        }
+                    )
+            idx = j
+            continue
+
+        # 跳过孤立的 tool / developer 消息
+        idx += 1
+
+    if not cleaned or cleaned[-1]["role"] != "user":
+        cleaned.append({"role": "user", "content": [{"type": "text", "text": "Continue."}]})
+    return cleaned
+
+
+def build_dsh_native_input(
+    pool: DeduplicatedCorpusPool,
+    label: str,
+    target_tokens: int,
+    bytes_per_token: float,
+    model_name: str = "deepseek-flash",
+) -> dict[str, Any]:
+    """构造可直接喂给官方 `@deepseek-ai/dsh-llm-deepseek` 的原生 `ctx.llm.stream()` 输入字典。"""
+    if not pool.unique_exchanges:
+        raise ValueError("语料池为空，无法构造 dsh 原生输入。")
+
+    target_bytes = int(target_tokens * bytes_per_token)
+    header = dict(pool.header_template) if pool.header_template else {
+        "config": {"model": model_name, "reasoningEffort": "high", "maxTokens": 256000}
+    }
+    raw_tools = header.get("tools") or []
+    clean_tools = [
+        {
+            "name": str(t.get("name") or ""),
+            "description": str(t.get("description") or ""),
+            "parameters": t.get("parameters") if isinstance(t.get("parameters"), dict) else {"type": "object"},
+        }
+        for t in raw_tools
+        if isinstance(t, dict) and t.get("name")
+    ]
+
+    assembled: list[dict[str, Any]] = []
+    if pool.system_message is not None:
+        assembled.append(pool.system_message)
+    assembled.append({"role": "user", "content": [{"type": "text", "text": "Start benchmark session."}]})
+
+    wire_group_sizes: list[int] = []
+    for grp in pool.unique_exchanges:
+        probe_body, _ = build_dsh_request_body_from_parts({}, grp, model=model_name)
+        wire_group_sizes.append(
+            len(json.dumps(probe_body.get("messages") or [], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        )
+
+    base_body, _ = build_dsh_request_body_from_parts(header, assembled, model=model_name)
+    approx_bytes = len(serialize_dsh_payload(base_body))
+
+    pool_len = len(pool.unique_exchanges)
+    round_idx = 0
+    while approx_bytes < target_bytes and round_idx <= 50:
+        progressed = False
+        for i in range(pool_len):
+            if approx_bytes >= target_bytes:
+                break
+            g_len = wire_group_sizes[i]
+            if g_len <= 2:
+                continue
+            rewritten = _rewrite_tool_ids_unique(pool.unique_exchanges[i], f"e2e_{label}_r{round_idx}_{i}")
+            assembled.extend(rewritten)
+            approx_bytes += g_len
+            progressed = True
+        round_idx += 1
+        if not progressed:
+            break
+
+    sanitized = _sanitize_dsh_messages_for_adapter(assembled)
+    return {
+        "label": label,
+        "target_tokens": target_tokens,
+        "model": model_name,
+        "tools": clean_tools,
+        "messages": sanitized,
+    }

@@ -15,7 +15,12 @@ from .anonymizer import (
     analyze_sessions_directory,
     merge_reports,
 )
-from .scaling import EXTREME_CONTEXT_TARGETS, run_extreme_suite
+from .scaling import (
+    E2E_CONTEXT_TARGETS,
+    EXTREME_CONTEXT_TARGETS,
+    build_dsh_native_input,
+    run_extreme_suite,
+)
 from .compressor import (
     DENSE_GZIP_LEVELS,
     DENSE_ZSTD_LEVELS,
@@ -214,6 +219,28 @@ def _cmd_extreme(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_dsh_inputs(args: argparse.Namespace) -> int:
+    sessions_dir = Path(args.sessions_dir).expanduser()
+    discovered = discover_session_files(sessions_dir)
+    specs = [(str(d.path), d.version_hint, d.is_compressed, d.file_size_bytes) for d in discovered]
+    pool = _build_corpus_pool_from_sessions(
+        specs,
+        args.model_config,
+        args.include_all_models,
+        max_pool_bytes=args.max_pool_mb * 1024 * 1024,
+    )
+    if not pool.unique_exchanges:
+        raise SystemExit("未从指定目录提取到有效 DeepSeek 会话语料。")
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for idx, (label, tok) in enumerate(E2E_CONTEXT_TARGETS):
+        payload = build_dsh_native_input(pool, label, tok, args.bytes_per_token)
+        out_file = out_dir / f"{idx:02d}_{label}.json"
+        out_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return 0
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     report = json.loads(Path(args.input).read_text(encoding="utf-8"))
     _write_outputs(
@@ -317,6 +344,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--dense-zstd-levels", default=None, help="密集扫描 zstd 等级，逗号分隔")
     p_ext.add_argument("--output", "-o", default=None, help="脱敏极限压测 JSON 输出路径")
     p_ext.set_defaults(func=_cmd_extreme)
+
+    # export-dsh-inputs（仅供本地/临时目录喂给 dsh-e2e-bench，严禁提交到仓库）
+    p_exp = sub.add_parser(
+        "export-dsh-inputs",
+        help="将跨会话去重真实语料导出为临时 dsh 原生消息输入，供 dsh-e2e-bench 实测使用（勿提交）",
+    )
+    p_exp.add_argument(
+        "--sessions-dir",
+        default=str(Path.home() / ".dsh" / "sessions"),
+        help="dsh sessions 目录路径",
+    )
+    p_exp.add_argument("--output-dir", "-o", required=True, help="临时输出目录（建议使用 /tmp）")
+    p_exp.add_argument("--bytes-per-token", type=float, default=3.4951, help="每 token 线协议字节密度")
+    p_exp.add_argument("--max-pool-mb", type=int, default=65, help="去重语料池上限（MB）")
+    p_exp.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
+    p_exp.add_argument("--include-all-models", action="store_true", help="采集所有模型语料")
+    p_exp.set_defaults(func=_cmd_export_dsh_inputs)
 
     # report
     p_rep = sub.add_parser(
