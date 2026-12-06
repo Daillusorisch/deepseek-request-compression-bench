@@ -56,7 +56,7 @@ class DeduplicatedCorpusPool:
         self,
         header: dict[str, Any],
         messages: list[dict[str, Any]],
-        max_pool_bytes: int = 45 * 1024 * 1024,
+        max_pool_bytes: int = 65 * 1024 * 1024,
     ) -> None:
         """从单会话最深上下文快照中抽取不重复的交互单元（每条消息按内容哈希去重）。"""
         if not self.header_template and header.get("tools"):
@@ -162,15 +162,28 @@ def build_extreme_payload(
     base_body, _ = build_dsh_request_body_from_parts(header, assembled, model=model_name)
     approx_bytes = len(serialize_dsh_payload(base_body))
 
+    # 预计算每个交互段在 DeepSeek Harness 线协议下的近似净字节增量，消除内部元字段导致的偏差
+    wire_group_sizes: list[int] = []
+    for grp in pool.unique_exchanges:
+        probe_body, _ = build_dsh_request_body_from_parts({}, grp, model=model_name)
+        probe_msgs = probe_body.get("messages") or []
+        wire_group_sizes.append(
+            len(json.dumps(probe_msgs, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        )
+
     unique_used = 0
     total_used = 0
     round_idx = 0
     pool_len = len(pool.unique_exchanges)
 
     while approx_bytes < target_bytes:
+        progressed = False
         for i in range(pool_len):
             if approx_bytes >= target_bytes:
                 break
+            g_wire_len = wire_group_sizes[i]
+            if g_wire_len <= 2:
+                continue
             grp = pool.unique_exchanges[i]
             suffix = f"r{round_idx}_{i}"
             rewritten = _rewrite_tool_ids_unique(grp, suffix)
@@ -178,15 +191,27 @@ def build_extreme_payload(
             total_used += 1
             if round_idx == 0:
                 unique_used += 1
-            approx_bytes += len(
-                json.dumps(rewritten, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            )
+            approx_bytes += g_wire_len
+            progressed = True
         round_idx += 1
-        if round_idx > 200:
+        if not progressed or round_idx > 200:
             break
 
     body, _ = build_dsh_request_body_from_parts(header, assembled, model=model_name)
     raw = serialize_dsh_payload(body)
+    # 最终二次校验：如因相邻 user/tool 合并导致实际线协议字节略低于目标 98%，继续补齐
+    pad_idx = 0
+    while len(raw) < int(target_bytes * 0.98) and pad_idx < pool_len * 4:
+        i = pad_idx % pool_len
+        if wire_group_sizes[i] > 2:
+            rewritten = _rewrite_tool_ids_unique(pool.unique_exchanges[i], f"pad_{pad_idx}")
+            assembled.extend(rewritten)
+            total_used += 1
+            if total_used <= pool_len:
+                unique_used = min(pool_len, unique_used + 1)
+            body, _ = build_dsh_request_body_from_parts(header, assembled, model=model_name)
+            raw = serialize_dsh_payload(body)
+        pad_idx += 1
 
     # 独立 64KB 分块压缩作为“零跨块长距离冗余”保守下界
     chunk_size = 64 * 1024

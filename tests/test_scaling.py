@@ -62,9 +62,10 @@ def _make_synthetic_pool(num_exchanges: int = 40) -> DeduplicatedCorpusPool:
 
 
 def test_build_extreme_payload_dedup_and_bounds() -> None:
-    pool = _make_synthetic_pool(60)
+    pool = _make_synthetic_pool(80)
+    target_bytes = 8_000 * 3.8
     raw, meta = build_extreme_payload(pool, target_tokens=8_000, bytes_per_token=3.8)
-    assert len(raw) >= 8_000 * 3.8 * 0.9
+    assert target_bytes * 0.98 <= len(raw) <= target_bytes * 1.15
     assert meta["unique_exchange_ratio"] == 1.0
     lb = meta["chunk_64k_independent_lower_bound"]
     assert 0 < lb["zstd_3_bytes"] < len(raw)

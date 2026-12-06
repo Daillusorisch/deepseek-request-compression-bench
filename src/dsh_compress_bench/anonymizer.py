@@ -44,6 +44,25 @@ CONTEXT_BUCKETS: tuple[tuple[str, int, int | None], ...] = (
 
 DEFAULT_ESTIMATED_BYTES_PER_TOKEN = 3.85
 
+# 各上下文分桶的代表性锚点目标体积（字节）；700K+ 取最大真实峰值请求
+_BUCKET_ANCHOR_TARGET_BYTES: dict[str, int | None] = {
+    "<32K": 100 * 1024,
+    "32K-128K": 400 * 1024,
+    "128K-256K": 750 * 1024,
+    "256K-512K": 1_250 * 1024,
+    "512K-700K": 1_900 * 1024,
+    "700K+": None,
+}
+
+
+def _is_better_anchor(bucket: str, cand_raw_bytes: int, prev_raw_bytes: int | None) -> bool:
+    if prev_raw_bytes is None:
+        return True
+    target = _BUCKET_ANCHOR_TARGET_BYTES.get(bucket)
+    if target is None:
+        return cand_raw_bytes > prev_raw_bytes
+    return abs(cand_raw_bytes - target) < abs(prev_raw_bytes - target)
+
 
 def classify_context_bucket(prompt_tokens: int) -> str:
     """将单次请求的 prompt token 数归入上下文分桶。"""
@@ -245,7 +264,7 @@ def _analyze_single_session_worker(
         sess_output_total += out_tok
 
         prev_cand = anchor_candidates.get(bname)
-        if prev_cand is None or raw_len > prev_cand[0]:
+        if _is_better_anchor(bname, raw_len, prev_cand[0] if prev_cand else None):
             anchor_candidates[bname] = (raw_len, effective_pt, step.seq)
 
     pending_batch: list[tuple[Any, int, Any, dict[str, Any]]] = []
@@ -400,7 +419,7 @@ def _build_corpus_pool_from_sessions(
     session_specs: list[tuple[str, int, bool, int]],
     model_config_path: str | None,
     include_all_models: bool,
-    max_pool_bytes: int = 35 * 1024 * 1024,
+    max_pool_bytes: int = 65 * 1024 * 1024,
 ) -> DeduplicatedCorpusPool:
     """从多个会话的最深快照抽取跨会话去重语料池，用于构造 700K/1M/2M/5M 极限上下文。"""
     pool = DeduplicatedCorpusPool.create()
@@ -570,7 +589,7 @@ def analyze_sessions_directory(
 
         for bname, (rlen, ptok, seq) in wr["_anchor_candidates"].items():
             prev = best_anchor_by_bucket.get(bname)
-            if prev is None or rlen > prev[0]:
+            if _is_better_anchor(bname, rlen, prev[0] if prev else None):
                 best_anchor_by_bucket[bname] = (
                     rlen,
                     ptok,
@@ -878,11 +897,11 @@ def merge_reports(reports: list[dict[str, Any]]) -> dict[str, Any]:
             weighted_bpt_num += float(ov["bytes_per_token_median"]) * reqs
             weighted_bpt_den += reqs
 
-        # 合并每个上下文分桶的真实密集压测锚点（取样本更大或更贴近服务端 Linux 的锚点）
+        # 合并每个上下文分桶的真实密集压测锚点（选取最贴近分桶典型体积的锚点，700K+ 取最大峰值）
         for anc in rep.get("dense_real_anchors", []):
             bname = anc["bucket"]
             prev = best_anchors_by_bucket.get(bname)
-            if prev is None or anc["benchmark"]["raw_bytes"] >= prev["benchmark"]["raw_bytes"]:
+            if _is_better_anchor(bname, anc["benchmark"]["raw_bytes"], prev["benchmark"]["raw_bytes"] if prev else None):
                 best_anchors_by_bucket[bname] = anc
 
         if len(rep.get("extreme_suite", [])) >= len(best_extreme_suite) and rep.get("extreme_suite"):

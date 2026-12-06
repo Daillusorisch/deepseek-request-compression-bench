@@ -9,7 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import __version__
-from .anonymizer import analyze_sessions_directory, merge_reports
+from .anonymizer import (
+    _build_corpus_pool_from_sessions,
+    _sanitized_hardware_info,
+    analyze_sessions_directory,
+    merge_reports,
+)
+from .scaling import EXTREME_CONTEXT_TARGETS, run_extreme_suite
 from .compressor import (
     DENSE_GZIP_LEVELS,
     DENSE_ZSTD_LEVELS,
@@ -152,6 +158,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
 def _cmd_merge(args: argparse.Namespace) -> int:
     reports = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.inputs]
     merged = merge_reports(reports)
+    if args.override_extreme:
+        ext_data = json.loads(Path(args.override_extreme).read_text(encoding="utf-8"))
+        if isinstance(ext_data, dict) and "extreme_suite" in ext_data:
+            merged["extreme_suite"] = ext_data["extreme_suite"]
+        elif isinstance(ext_data, list):
+            merged["extreme_suite"] = ext_data
     _write_outputs(
         merged,
         output_json=args.output,
@@ -159,6 +171,46 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         csv_dir=args.csv_dir,
         strip_merge_state=args.strip_merge_state,
     )
+    return 0
+
+
+def _cmd_extreme(args: argparse.Namespace) -> int:
+    sessions_dir = Path(args.sessions_dir).expanduser()
+    discovered = discover_session_files(sessions_dir)
+    specs = [(str(d.path), d.version_hint, d.is_compressed, d.file_size_bytes) for d in discovered]
+    pool = _build_corpus_pool_from_sessions(
+        specs,
+        args.model_config,
+        args.include_all_models,
+        max_pool_bytes=args.max_pool_mb * 1024 * 1024,
+    )
+    if not pool.unique_exchanges:
+        raise SystemExit("未从指定目录提取到有效 DeepSeek 会话语料。")
+    results = run_extreme_suite(
+        pool=pool,
+        bytes_per_token=args.bytes_per_token,
+        targets=EXTREME_CONTEXT_TARGETS,
+        gzip_levels=_parse_int_list(args.dense_gzip_levels, DENSE_GZIP_LEVELS),
+        zstd_levels=_parse_int_list(args.dense_zstd_levels, DENSE_ZSTD_LEVELS),
+    )
+    for item in results:
+        item["measured_on"] = args.host_label
+    payload = {
+        "anonymized": True,
+        "measured_on": args.host_label,
+        "hardware": _sanitized_hardware_info(),
+        "bytes_per_token": args.bytes_per_token,
+        "pool_unique_exchanges": len(pool.unique_exchanges),
+        "pool_unique_bytes": pool.total_unique_bytes,
+        "extreme_suite": results,
+    }
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text, encoding="utf-8")
+    else:
+        print(text)
     return 0
 
 
@@ -242,8 +294,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_merge.add_argument("--output", "-o", required=True, help="合并后的脱敏 JSON 输出路径")
     p_merge.add_argument("--markdown", "-m", default=None, help="合并后的 Markdown 报告输出路径")
     p_merge.add_argument("--csv-dir", default=None, help="合并后的 CSV 导出目录")
+    p_merge.add_argument("--override-extreme", default=None, help="使用独立 extreme 子命令导出的 JSON 替换极限压测段")
     p_merge.add_argument("--strip-merge-state", action="store_true", help="移除内部合并状态字段")
     p_merge.set_defaults(func=_cmd_merge)
+
+    # extreme
+    p_ext = sub.add_parser(
+        "extreme",
+        help="基于跨会话去重真实语料，独立运行 700K/1M/2M/5M 极限上下文 31 级密集压测",
+    )
+    p_ext.add_argument(
+        "--sessions-dir",
+        default=str(Path.home() / ".dsh" / "sessions"),
+        help="dsh sessions 目录路径",
+    )
+    p_ext.add_argument("--host-label", default="local", help="匿名节点标签")
+    p_ext.add_argument("--bytes-per-token", type=float, default=3.50, help="线协议每 token 字节密度（默认 3.50）")
+    p_ext.add_argument("--max-pool-mb", type=int, default=65, help="去重语料池最大采集体积（MB）")
+    p_ext.add_argument("--model-config", default=None, help="自定义 model_aliases.json 路径")
+    p_ext.add_argument("--include-all-models", action="store_true", help="采集所有模型语料")
+    p_ext.add_argument("--dense-gzip-levels", default=None, help="密集扫描 gzip 等级，逗号分隔")
+    p_ext.add_argument("--dense-zstd-levels", default=None, help="密集扫描 zstd 等级，逗号分隔")
+    p_ext.add_argument("--output", "-o", default=None, help="脱敏极限压测 JSON 输出路径")
+    p_ext.set_defaults(func=_cmd_extreme)
 
     # report
     p_rep = sub.add_parser(
