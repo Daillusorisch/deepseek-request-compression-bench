@@ -1,9 +1,4 @@
 # DeepSeek API 请求体压缩（`gzip` / `zstd`）实测评估与复现基准
-
-> 本文基于个人两台开发主机上的 **DeepSeek Harness (`dsh`)** 真实会话日志（`58,640` 次有效 API 请求，包含主会话与 Subagent），结合离线逐轮请求体还原与基于官方 `@deepseek-ai/*` npm 包的真实 `TLSv1.3` 限速网络栈测试，评估在 DeepSeek Messages API（`/v1/messages`）上支持 HTTP 请求体压缩（`Content-Encoding: gzip` / `zstd`）对上行带宽、端到端首字延迟（TTFT）及服务端 CPU 开销的实际影响。
->
-> **数据溯源**：仓库内全部公开数据（[data/merged_summary.json](data/merged_summary.json)、[data/e2e_network_bench.json](data/e2e_network_bench.json) 及三份 CSV）均由代码提交 **`a4bcfe3`** 统一生成；Python 请求体构造器与官方 `@deepseek-ai/dsh-llm-deepseek` 的字节级一致性由自动化差分测试（`Buffer.compare === 0`）验证。除标注十进制传输速率（`Mbps` / `Gbps` / `MB/s`）外，体积与载荷大小统一采用二进制单位（`KiB` / `MiB` / `GiB`），必要处并列标注十进制换算。
-
 ---
 
 ## TL;DR
